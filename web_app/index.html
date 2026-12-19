@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>ESP32-WROOM 16x2 LCD Monitor | Women Safety Project</title>
+  <title>ESP32-WROOM Wi-Fi &amp; Internet Manager | Women Safety Project</title>
   <link rel="stylesheet" href="./styles.css">
   <script type="module" src="./app.js"></script>
 </head>
@@ -14,17 +14,21 @@
   <header class="site-header">
     <div class="container header-inner">
       <div class="brand">
-        <p class="eyebrow">ESP32-WROOM-32 &middot; PlatformIO Hardware Console</p>
-        <h1>ESP32 16x2 Parallel LCD Display</h1>
+        <p class="eyebrow">ESP32-WROOM-32 &middot; Captive Portal &amp; Internet Telemetry</p>
+        <h1>ESP32 Wi-Fi &amp; Internet Console</h1>
       </div>
-      <div class="status-cluster" aria-label="Device connection summary">
+      <div class="status-cluster" aria-label="Connection status summary">
         <span id="transport-badge" class="badge badge-neutral">
           <span class="badge-icon" aria-hidden="true">&#9675;</span>
-          <span id="transport-label">Offline Preview</span>
+          <span id="transport-label">Offline</span>
         </span>
-        <span id="lcd-badge" class="badge badge-neutral">
-          <span class="badge-icon" aria-hidden="true">&#9633;</span>
-          <span id="lcd-label">LCD: Awaiting ESP32</span>
+        <span id="wifi-badge" class="badge badge-warn">
+          <span class="badge-icon" aria-hidden="true">&#9678;</span>
+          <span id="wifi-label">Wi-Fi: Not Linked</span>
+        </span>
+        <span id="internet-badge" class="badge badge-warn">
+          <span class="badge-icon" aria-hidden="true">&#9729;</span>
+          <span id="internet-label">Internet: Unknown</span>
         </span>
       </div>
     </div>
@@ -33,90 +37,68 @@
   <main id="main-content" class="container layout-grid" tabindex="-1">
     <div id="live-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
 
-    <!-- Primary Card: Mirrored 16x2 Parallel LCD -->
-    <section class="card card-wide" aria-labelledby="lcd-mirror-heading">
+    <!-- Card 1: Live Wi-Fi & Internet Telemetry -->
+    <section class="card card-wide" aria-labelledby="telemetry-heading">
       <div class="card-header">
         <div>
-          <h2 id="lcd-mirror-heading">Connected Display Mirror (16&times;2 HD44780)</h2>
-          <p id="lcd-sync-subtitle" class="muted">
-            Showing boot state from <code>src/main.cpp</code>. Connect via USB Web Serial or Wi-Fi for live hardware sync.
+          <h2 id="telemetry-heading">ESP32 Wi-Fi &amp; Internet Performance</h2>
+          <p id="status-subtitle" class="muted">
+            Connect directly to the ESP32 AP (<code>WomenSafety-ESP32</code> &rarr; <code>192.168.4.1</code>) for auto-opening Captive Portal, or link below via Wi-Fi / USB Serial.
           </p>
         </div>
-        <div class="lcd-toolbar">
-          <button id="theme-lcd-btn" type="button" class="btn btn-secondary" aria-pressed="false">
-            Blue Backlight
-          </button>
-          <button id="show-hi-btn" type="button" class="btn btn-secondary">
-            Show &ldquo;Hi&rdquo;
-          </button>
-          <button id="clear-lcd-btn" type="button" class="btn btn-secondary">
-            Clear LCD
-          </button>
-        </div>
-      </div>
-
-      <div class="lcd-bezel" data-backlight="green">
-        <div class="lcd-pcb-label" aria-hidden="true">1602A PARALLEL 4-BIT &middot; 5V &middot; RW=GND</div>
-        <div
-          id="lcd-screen"
-          class="lcd-screen"
-          role="region"
-          aria-label="Simulated 16 by 2 LCD screen"
-          aria-live="polite"
-        >
-          <div class="lcd-row" id="lcd-row-0" aria-label="Row 1"></div>
-          <div class="lcd-row" id="lcd-row-1" aria-label="Row 2"></div>
+        <div class="toolbar">
+          <button id="test-internet-btn" type="button" class="btn btn-primary">Test Internet</button>
+          <button id="ap-off-btn" type="button" class="btn btn-secondary" hidden>Switch to STA-Only</button>
+          <button id="forget-wifi-btn" type="button" class="btn btn-secondary">Forget Saved Wi-Fi</button>
         </div>
       </div>
 
       <dl class="meta-strip">
         <div>
-          <dt>Display Mode</dt>
-          <dd id="meta-display-type">16x2 Parallel LCD (4-bit)</dd>
+          <dt>Station Wi-Fi (SSID)</dt>
+          <dd id="meta-ssid">&mdash;</dd>
         </div>
         <div>
-          <dt>Hardware Status</dt>
-          <dd id="meta-lcd-connected">Preview (Not Linked)</dd>
+          <dt>Station IP / mDNS</dt>
+          <dd id="meta-ip">&mdash;</dd>
         </div>
         <div>
-          <dt>Updates</dt>
-          <dd id="meta-update-count">0</dd>
+          <dt>Signal Strength (RSSI)</dt>
+          <dd id="meta-rssi">&mdash;</dd>
         </div>
         <div>
-          <dt>ESP32 Uptime</dt>
+          <dt>Internet Latency</dt>
+          <dd id="meta-latency">&mdash;</dd>
+        </div>
+        <div>
+          <dt>Setup Captive AP</dt>
+          <dd id="meta-ap">WomenSafety-ESP32 (192.168.4.1)</dd>
+        </div>
+        <div>
+          <dt>ESP32 Free Heap</dt>
+          <dd id="meta-heap">&mdash;</dd>
+        </div>
+        <div>
+          <dt>CPU / Chip</dt>
+          <dd id="meta-chip">ESP32-WROOM-32</dd>
+        </div>
+        <div>
+          <dt>Uptime</dt>
           <dd id="meta-uptime">&mdash;</dd>
         </div>
       </dl>
     </section>
 
-    <!-- Card 2: Connect ESP32 (USB Web Serial + Wi-Fi) -->
-    <section class="card" aria-labelledby="connect-heading">
-      <h2 id="connect-heading">Connect ESP32-WROOM</h2>
+    <!-- Card 2: Link to ESP32 Device -->
+    <section class="card" aria-labelledby="link-heading">
+      <h2 id="link-heading">Link to ESP32 Device</h2>
 
-      <div class="connection-block">
-        <h3>Option A: USB Web Serial</h3>
-        <p class="hint">
-          Plug the ESP32 into USB and connect directly from Chrome or Edge at <code>115200</code> baud.
-        </p>
-        <p id="serial-support-note" class="inline-notice" hidden></p>
-        <div class="btn-row">
-          <button id="serial-connect-btn" type="button" class="btn btn-primary">
-            Connect USB Serial
-          </button>
-          <button id="serial-disconnect-btn" type="button" class="btn btn-secondary" hidden>
-            Disconnect USB
-          </button>
-        </div>
-      </div>
-
-      <hr class="divider">
-
-      <form id="wifi-connect-form" aria-labelledby="wifi-connect-heading" novalidate>
-        <h3 id="wifi-connect-heading">Option B: Wi-Fi (WebSocket + HTTP)</h3>
+      <form id="wifi-connect-form" aria-labelledby="wifi-link-heading" novalidate>
+        <h3 id="wifi-link-heading">Connect Over Wi-Fi (HTTP / WebSocket)</h3>
         <div class="form-field">
           <label for="esp-host">ESP32 Hostname or IP Address <span aria-hidden="true">*</span></label>
           <span id="esp-host-hint" class="hint">
-            Default AP: <code>192.168.4.1</code> (SSID <code>WomenSafety-ESP32</code>) or <code>esp32-lcd.local</code>.
+            Captive AP: <code>192.168.4.1</code> or router mDNS <code>esp32-safety.local</code>.
           </span>
           <input
             id="esp-host"
@@ -134,72 +116,38 @@
         </div>
 
         <div class="btn-row">
-          <button id="wifi-connect-btn" type="submit" class="btn btn-primary">
-            Connect Wi-Fi
-          </button>
-          <button id="wifi-disconnect-btn" type="button" class="btn btn-secondary" hidden>
-            Disconnect Wi-Fi
-          </button>
-          <button id="wifi-refresh-btn" type="button" class="btn btn-secondary">
-            Poll HTTP Status
-          </button>
-        </div>
-      </form>
-    </section>
-
-    <!-- Card 3: Send Text to Physical LCD -->
-    <section class="card" aria-labelledby="write-lcd-heading">
-      <h2 id="write-lcd-heading">Write to 16&times;2 LCD</h2>
-      <form id="lcd-write-form" aria-labelledby="write-lcd-heading" novalidate>
-        <div class="form-field">
-          <div class="label-row">
-            <label for="line1-input">Row 1 Text</label>
-            <span id="line1-count" class="char-count">2 / 16</span>
-          </div>
-          <span id="line1-hint" class="hint">Up to 16 ASCII characters shown on top row.</span>
-          <input
-            id="line1-input"
-            name="line1"
-            type="text"
-            maxlength="16"
-            value="Hi"
-            enterkeyhint="next"
-            aria-describedby="line1-hint line1-error"
-          >
-          <span id="line1-error" class="field-error" role="alert"></span>
-        </div>
-
-        <div class="form-field">
-          <div class="label-row">
-            <label for="line2-input">Row 2 Text</label>
-            <span id="line2-count" class="char-count">13 / 16</span>
-          </div>
-          <span id="line2-hint" class="hint">Up to 16 ASCII characters shown on bottom row.</span>
-          <input
-            id="line2-input"
-            name="line2"
-            type="text"
-            maxlength="16"
-            value="LCD Connected"
-            enterkeyhint="send"
-            aria-describedby="line2-hint line2-error"
-          >
-          <span id="line2-error" class="field-error" role="alert"></span>
-        </div>
-
-        <div class="btn-row">
-          <button id="lcd-send-btn" type="submit" class="btn btn-primary">
-            Update LCD Display
-          </button>
+          <button id="wifi-connect-btn" type="submit" class="btn btn-primary">Connect to ESP32</button>
+          <button id="wifi-disconnect-btn" type="button" class="btn btn-secondary" hidden>Disconnect</button>
+          <button id="wifi-refresh-btn" type="button" class="btn btn-secondary">Poll Status</button>
         </div>
       </form>
 
       <hr class="divider">
 
-      <form id="wifi-provision-form" aria-labelledby="wifi-provision-heading" novalidate>
-        <h3 id="wifi-provision-heading">Provision Router Wi-Fi (Optional)</h3>
+      <div>
+        <h3>Or Link via USB Web Serial</h3>
+        <p class="hint">Connect ESP32 via USB at <code>115200</code> baud in Chrome or Edge (also works on GitHub Pages HTTPS).</p>
+        <p id="serial-support-note" class="inline-notice" hidden></p>
+        <div class="btn-row">
+          <button id="serial-connect-btn" type="button" class="btn btn-secondary">Connect USB Serial</button>
+          <button id="serial-disconnect-btn" type="button" class="btn btn-secondary" hidden>Disconnect USB</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Card 3: Wi-Fi Network Scanner & Credentials -->
+    <section class="card" aria-labelledby="provision-heading">
+      <div class="card-header">
+        <h2 id="provision-heading">Select Wi-Fi &amp; Password</h2>
+        <button id="scan-wifi-btn" type="button" class="btn btn-secondary btn-compact">Scan Wi-Fi</button>
+      </div>
+
+      <p class="hint">Scan nearby networks and tap one to fill its SSID, or type any Wi-Fi name manually.</p>
+      <ul id="network-list" class="network-list" aria-live="polite"></ul>
+
+      <form id="wifi-provision-form" aria-labelledby="provision-heading" novalidate>
         <div class="form-field">
-          <label for="router-ssid">Wi-Fi Network Name (SSID) <span aria-hidden="true">*</span></label>
+          <label for="router-ssid">Wi-Fi Name (SSID) <span aria-hidden="true">*</span></label>
           <input
             id="router-ssid"
             name="ssid"
@@ -213,67 +161,43 @@
           >
           <span id="router-ssid-error" class="field-error" role="alert"></span>
         </div>
+
         <div class="form-field">
           <label for="router-pass">Wi-Fi Password</label>
-          <input
-            id="router-pass"
-            name="password"
-            type="password"
-            autocomplete="off"
-            enterkeyhint="done"
-          >
+          <div class="pw-row">
+            <input
+              id="router-pass"
+              name="password"
+              type="password"
+              autocomplete="off"
+              enterkeyhint="done"
+            >
+            <button id="toggle-pass-btn" type="button" class="btn btn-secondary" aria-pressed="false">
+              Show
+            </button>
+          </div>
+          <span class="hint">Leave blank for open Wi-Fi networks.</span>
         </div>
-        <button type="submit" class="btn btn-secondary">Save Wi-Fi to ESP32</button>
+
+        <button id="provision-submit-btn" type="submit" class="btn btn-primary">
+          Connect ESP32 to Wi-Fi
+        </button>
       </form>
     </section>
 
-    <!-- Card 4: Pin Mapping & Telemetry -->
-    <section class="card card-wide" aria-labelledby="wiring-heading">
-      <div class="card-header">
-        <h2 id="wiring-heading">ESP32-WROOM &harr; 16&times;2 Parallel LCD Pinout</h2>
-        <span id="wifi-info-pill" class="pill">AP: WomenSafety-ESP32 (192.168.4.1)</span>
+    <!-- Card 4: Live Event Log -->
+    <section class="card card-wide" aria-labelledby="log-heading">
+      <div class="label-row">
+        <h2 id="log-heading">Device &amp; Network Event Log</h2>
+        <button id="clear-log-btn" type="button" class="btn btn-secondary btn-compact">Clear Log</button>
       </div>
-
-      <div class="table-wrap">
-        <table>
-          <caption>4-bit HD44780 Parallel LCD GPIO Connections</caption>
-          <thead>
-            <tr>
-              <th scope="col">LCD Pin</th>
-              <th scope="col">Signal</th>
-              <th scope="col">ESP32-WROOM Pin</th>
-              <th scope="col">Purpose</th>
-            </tr>
-          </thead>
-          <tbody id="pinout-tbody">
-            <tr><th scope="row">Pin 1</th><td>VSS</td><td>GND</td><td>Ground reference</td></tr>
-            <tr><th scope="row">Pin 2</th><td>VDD</td><td>VIN (5V)</td><td>LCD logic supply</td></tr>
-            <tr><th scope="row">Pin 3</th><td>V0</td><td>10k&Omega; Pot / 1k&Omega; to GND</td><td>Display contrast</td></tr>
-            <tr><th scope="row">Pin 4</th><td>RS</td><td id="pin-rs">GPIO 19</td><td>Register Select</td></tr>
-            <tr><th scope="row">Pin 5</th><td>RW</td><td id="pin-rw">GND</td><td>Write-only mode</td></tr>
-            <tr><th scope="row">Pin 6</th><td>E</td><td id="pin-e">GPIO 23</td><td>Enable strobe</td></tr>
-            <tr><th scope="row">Pin 11</th><td>D4</td><td id="pin-d4">GPIO 18</td><td>Data bit 4</td></tr>
-            <tr><th scope="row">Pin 12</th><td>D5</td><td id="pin-d5">GPIO 17</td><td>Data bit 5</td></tr>
-            <tr><th scope="row">Pin 13</th><td>D6</td><td id="pin-d6">GPIO 16</td><td>Data bit 6</td></tr>
-            <tr><th scope="row">Pin 14</th><td>D7</td><td id="pin-d7">GPIO 4</td><td>Data bit 7</td></tr>
-            <tr><th scope="row">Pin 15–16</th><td>A / K</td><td>5V (via 220&Omega;) / GND</td><td>LED Backlight</td></tr>
-          </tbody>
-        </table>
-      </div>
-
-      <div class="log-block">
-        <div class="label-row">
-          <h3>Device Event Log</h3>
-          <button id="clear-log-btn" type="button" class="btn btn-secondary btn-compact">Clear Log</button>
-        </div>
-        <ol id="event-log" class="event-log"></ol>
-      </div>
+      <ol id="event-log" class="event-log"></ol>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p class="footer-project">Women Safety Project &middot; PlatformIO ESP32 DevKit WROOM &amp; 16&times;2 Parallel LCD</p>
+      <p class="footer-project">Women Safety Project &middot; PlatformIO ESP32-WROOM Wi-Fi &amp; Internet Portal</p>
       <p class="footer-credits">
         Developed by <strong>Shruthi</strong>, <strong>Tejaswini</strong>, <strong>Manasa</strong>, and <strong>Varshini</strong>
       </p>

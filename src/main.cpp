@@ -1,140 +1,208 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <DNSServer.h>
 #include <ESPmDNS.h>
-#include <LiquidCrystal.h>
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WebSocketsServer.h>
 #include <WiFi.h>
+#include <WiFiClient.h>
 
 #include "config.h"
+#include "portal_html.h"
 
 namespace {
 
-LiquidCrystal lcd(LCD_PIN_RS, LCD_PIN_E, LCD_PIN_D4, LCD_PIN_D5, LCD_PIN_D6, LCD_PIN_D7);
+DNSServer dnsServer;
 WebServer httpServer(HTTP_PORT);
 WebSocketsServer wsServer(WS_PORT);
 Preferences prefs;
 
-struct LcdState {
-  bool connected = false;
-  String line1 = INITIAL_LINE_1;
-  String line2 = INITIAL_LINE_2;
-  unsigned long updateCount = 0;
-} lcdState;
+struct NetState {
+  bool apActive = false;
+  bool internetOnline = false;
+  unsigned long internetLatencyMs = 0;
+  unsigned long lastInternetCheckMs = 0;
+} netState;
 
 String serialRxBuffer;
-unsigned long lastSerialHeartbeatMs = 0;
+unsigned long lastTelemetryMs = 0;
+unsigned long bootBtnDownSince = 0;
 
-/**
- * Truncates or pads a string to exactly LCD_COLS characters for clean row writes.
- */
-String formatLcdRow(const String& raw) {
-  String clean;
-  clean.reserve(LCD_COLS);
-  for (size_t i = 0; i < raw.length() && clean.length() < LCD_COLS; ++i) {
-    char c = raw[i];
-    clean += (c >= 32 && c <= 126) ? c : ' ';
-  }
-  return clean;
-}
-
-String padTo16(const String& text) {
-  String out = text;
-  while (out.length() < LCD_COLS) {
-    out += ' ';
-  }
-  return out;
+void sendCorsHeaders() {
+  httpServer.sendHeader("Access-Control-Allow-Origin", "*");
+  httpServer.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  httpServer.sendHeader("Access-Control-Allow-Headers", "Content-Type");
 }
 
 /**
- * Serializes the full ESP32 + 16x2 LCD state into JSON for HTTP, WS, and Serial.
+ * Checks real Internet reachability & TCP/HTTP latency when STA Wi-Fi is connected.
  */
-String buildStateJson(const char* eventName = "lcd_state") {
+void runInternetCheck() {
+  if (WiFi.status() != WL_CONNECTED) {
+    netState.internetOnline = false;
+    netState.internetLatencyMs = 0;
+    return;
+  }
+
+  WiFiClient client;
+  const unsigned long startMs = millis();
+  if (!client.connect(INTERNET_TEST_HOST, INTERNET_TEST_PORT, 3500)) {
+    netState.internetOnline = false;
+    netState.internetLatencyMs = 0;
+    return;
+  }
+
+  client.printf("HEAD %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+                INTERNET_TEST_PATH, INTERNET_TEST_HOST);
+
+  unsigned long waitStart = millis();
+  while (client.connected() && !client.available() && millis() - waitStart < 3000) {
+    delay(10);
+  }
+
+  netState.internetOnline = client.available() > 0;
+  netState.internetLatencyMs = netState.internetOnline ? (millis() - startMs) : 0;
+  client.stop();
+}
+
+String buildStateJson(const char* eventName = "net_state") {
   JsonDocument doc;
   doc["event"] = eventName;
   doc["device"] = "ESP32-WROOM-32";
-  doc["displayType"] = "16x2 Parallel LCD (4-bit)";
-  doc["lcdConnected"] = lcdState.connected;
-  doc["cols"] = LCD_COLS;
-  doc["rows"] = LCD_ROWS;
-  doc["updateCount"] = lcdState.updateCount;
   doc["uptimeMs"] = millis();
 
-  JsonArray lines = doc["lines"].to<JsonArray>();
-  lines.add(lcdState.line1);
-  lines.add(lcdState.line2);
+  JsonObject wifi = doc["wifi"].to<JsonObject>();
+  wifi["mode"] = (WiFi.getMode() == WIFI_STA) ? "STA" : "AP_STA";
+  wifi["apActive"] = netState.apActive;
+  wifi["apSsid"] = AP_SSID;
+  wifi["apIp"] = netState.apActive ? WiFi.softAPIP().toString() : "";
+  wifi["staConnected"] = (WiFi.status() == WL_CONNECTED);
+  wifi["staSsid"] = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : "";
+  wifi["staIp"] = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "";
+  wifi["gateway"] = (WiFi.status() == WL_CONNECTED) ? WiFi.gatewayIP().toString() : "";
+  wifi["dns"] = (WiFi.status() == WL_CONNECTED) ? WiFi.dnsIP().toString() : "";
+  wifi["rssi"] = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
+  wifi["mdns"] = String(MDNS_HOSTNAME) + ".local";
+  wifi["wsPort"] = WS_PORT;
 
-  JsonObject pins = doc["pins"].to<JsonObject>();
-  pins["rs"] = LCD_PIN_RS;
-  pins["e"] = LCD_PIN_E;
-  pins["d4"] = LCD_PIN_D4;
-  pins["d5"] = LCD_PIN_D5;
-  pins["d6"] = LCD_PIN_D6;
-  pins["d7"] = LCD_PIN_D7;
-  pins["rw"] = "GND";
+  JsonObject inet = doc["internet"].to<JsonObject>();
+  inet["online"] = netState.internetOnline;
+  inet["latencyMs"] = netState.internetLatencyMs;
+  inet["testHost"] = INTERNET_TEST_HOST;
 
-  JsonObject net = doc["wifi"].to<JsonObject>();
-  net["apSsid"] = AP_SSID;
-  net["apIp"] = WiFi.softAPIP().toString();
-  net["staConnected"] = (WiFi.status() == WL_CONNECTED);
-  net["staSsid"] = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : "";
-  net["staIp"] = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "";
-  net["mdns"] = String(MDNS_HOSTNAME) + ".local";
-  net["wsPort"] = WS_PORT;
+  JsonObject sys = doc["system"].to<JsonObject>();
+  sys["chipModel"] = ESP.getChipModel();
+  sys["cpuMhz"] = ESP.getCpuFreqMHz();
+  sys["freeHeap"] = ESP.getFreeHeap();
 
-  String json;
-  serializeJson(doc, json);
-  return json;
+  String out;
+  serializeJson(doc, out);
+  return out;
 }
 
-void broadcastState(const char* eventName = "lcd_state") {
+void broadcastState(const char* eventName = "net_state") {
   String payload = buildStateJson(eventName);
   wsServer.broadcastTXT(payload);
   Serial.println(payload);
 }
 
-/**
- * Updates both rows of the physical 16x2 parallel LCD and notifies connected clients.
- */
-void writeLcdLines(const String& rawLine1, const String& rawLine2, bool notify = true) {
-  lcdState.line1 = formatLcdRow(rawLine1);
-  lcdState.line2 = formatLcdRow(rawLine2);
-  lcdState.updateCount++;
-
-  lcd.setCursor(0, 0);
-  lcd.print(padTo16(lcdState.line1));
-  lcd.setCursor(0, 1);
-  lcd.print(padTo16(lcdState.line2));
-
-  if (notify) {
-    broadcastState("lcd_state");
-  }
+void startCaptivePortalAp() {
+  if (netState.apActive) return;
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(AP_SSID);  // Open AP so phone/PC captive portal pops up directly
+  delay(100);
+  dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
+  netState.apActive = true;
 }
 
-void connectWifiFromPrefs() {
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(AP_SSID, AP_PASS);
+void stopCaptivePortalAp() {
+  if (!netState.apActive) return;
+  dnsServer.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  netState.apActive = false;
+}
 
+bool connectStationWifi(const String& ssid, const String& password) {
+  if (ssid.isEmpty()) return false;
+
+  WiFi.setSleep(false);  // Disable modem sleep for maximum Wi-Fi & internet throughput
+  WiFi.begin(ssid.c_str(), password.c_str());
+
+  const unsigned long startAttempt = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < WIFI_CONNECT_TIMEOUT_MS) {
+    dnsServer.processNextRequest();
+    delay(150);
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    digitalWrite(STATUS_LED_PIN, HIGH);
+    MDNS.begin(MDNS_HOSTNAME);
+    runInternetCheck();
+    return true;
+  }
+
+  digitalWrite(STATUS_LED_PIN, LOW);
+  netState.internetOnline = false;
+  netState.internetLatencyMs = 0;
+  return false;
+}
+
+void initWifiOnBoot() {
   prefs.begin("wifi", true);
   String savedSsid = prefs.getString("ssid", "");
   String savedPass = prefs.getString("pass", "");
   prefs.end();
 
-  if (savedSsid.length() > 0) {
-    WiFi.begin(savedSsid.c_str(), savedPass.c_str());
-    unsigned long startAttempt = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 6000) {
-      delay(200);
+  if (!savedSsid.isEmpty()) {
+    WiFi.mode(WIFI_STA);
+    if (connectStationWifi(savedSsid, savedPass)) {
+      netState.apActive = false;
+      return;
     }
   }
 
+  // No saved network or connection failed -> launch Captive Portal AP automatically
+  startCaptivePortalAp();
   MDNS.begin(MDNS_HOSTNAME);
 }
 
-/**
- * Shared command processor for WebSocket, HTTP JSON, and USB Serial messages.
- */
+String buildScanJson() {
+  int count = WiFi.scanNetworks(false, false);
+  JsonDocument doc;
+  JsonArray arr = doc["networks"].to<JsonArray>();
+
+  // Deduplicate SSIDs while keeping strongest RSSI
+  for (int i = 0; i < count; ++i) {
+    String ssid = WiFi.SSID(i);
+    if (ssid.isEmpty()) continue;
+
+    bool duplicate = false;
+    for (JsonObject existing : arr) {
+      if (existing["ssid"] == ssid) {
+        if (WiFi.RSSI(i) > existing["rssi"].as<int>()) {
+          existing["rssi"] = WiFi.RSSI(i);
+        }
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
+
+    JsonObject net = arr.add<JsonObject>();
+    net["ssid"] = ssid;
+    net["rssi"] = WiFi.RSSI(i);
+    net["channel"] = WiFi.channel(i);
+    net["open"] = (WiFi.encryptionType(i) == WIFI_AUTH_OPEN);
+  }
+  WiFi.scanDelete();
+
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
 bool handleCommandJson(const String& rawJson, String& errorOut) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, rawJson);
@@ -145,43 +213,61 @@ bool handleCommandJson(const String& rawJson, String& errorOut) {
 
   String cmd = doc["cmd"] | doc["action"] | "";
   if (cmd == "get_state" || cmd == "ping") {
-    broadcastState("lcd_state");
+    broadcastState("net_state");
     return true;
   }
-  if (cmd == "show_hi") {
-    writeLcdLines(INITIAL_LINE_1, INITIAL_LINE_2);
+  if (cmd == "internet_check") {
+    runInternetCheck();
+    broadcastState("internet_checked");
     return true;
   }
-  if (cmd == "clear") {
-    writeLcdLines("", "");
+  if (cmd == "scan_wifi") {
+    String scanPayload = buildScanJson();
+    wsServer.broadcastTXT(scanPayload);
+    Serial.println(scanPayload);
     return true;
   }
-  if (cmd == "set_wifi") {
+  if (cmd == "disable_ap") {
+    if (WiFi.status() != WL_CONNECTED) {
+      errorOut = "Connect to Wi-Fi before disabling setup AP";
+      return false;
+    }
+    stopCaptivePortalAp();
+    broadcastState("ap_disabled");
+    return true;
+  }
+  if (cmd == "enable_ap") {
+    startCaptivePortalAp();
+    broadcastState("ap_enabled");
+    return true;
+  }
+  if (cmd == "forget_wifi") {
+    prefs.begin("wifi", false);
+    prefs.clear();
+    prefs.end();
+    WiFi.disconnect(true, true);
+    netState.internetOnline = false;
+    netState.internetLatencyMs = 0;
+    digitalWrite(STATUS_LED_PIN, LOW);
+    startCaptivePortalAp();
+    broadcastState("wifi_forgotten");
+    return true;
+  }
+  if (cmd == "set_wifi" || doc["ssid"].is<const char*>()) {
     String ssid = doc["ssid"] | "";
     String pass = doc["password"] | "";
     if (ssid.isEmpty()) {
       errorOut = "SSID cannot be empty";
       return false;
     }
+
     prefs.begin("wifi", false);
     prefs.putString("ssid", ssid);
     prefs.putString("pass", pass);
     prefs.end();
 
-    WiFi.begin(ssid.c_str(), pass.c_str());
-    unsigned long startAttempt = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 7000) {
-      delay(200);
-    }
+    connectStationWifi(ssid, pass);
     broadcastState("wifi_updated");
-    return true;
-  }
-
-  // Default or explicit "set_lcd": update displayed text
-  if (cmd == "set_lcd" || doc["line1"].is<const char*>() || doc["line2"].is<const char*>()) {
-    String l1 = doc["line1"].is<const char*>() ? doc["line1"].as<String>() : lcdState.line1;
-    String l2 = doc["line2"].is<const char*>() ? doc["line2"].as<String>() : lcdState.line2;
-    writeLcdLines(l1, l2);
     return true;
   }
 
@@ -189,68 +275,57 @@ bool handleCommandJson(const String& rawJson, String& errorOut) {
   return false;
 }
 
-void sendCorsHeaders() {
-  httpServer.sendHeader("Access-Control-Allow-Origin", "*");
-  httpServer.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  httpServer.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+void servePortalPage() {
+  sendCorsHeaders();
+  httpServer.send_P(200, "text/html", PORTAL_HTML);
+}
+
+void handleCaptiveRedirect() {
+  if (netState.apActive && httpServer.hostHeader() != WiFi.softAPIP().toString()) {
+    httpServer.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
+    httpServer.send(302, "text/plain", "");
+    return;
+  }
+  servePortalPage();
 }
 
 void setupHttpServer() {
-  httpServer.on("/", HTTP_GET, []() {
-    sendCorsHeaders();
-    String html = F(
-        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>ESP32 16x2 LCD Node</title>"
-        "<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:2rem auto;padding:0 1rem;}"
-        "pre{background:#102a16;color:#b8ff8d;padding:1rem;border-radius:8px;font-size:1.25rem;}</style>"
-        "</head><body><h1>ESP32-WROOM 16x2 LCD Node</h1><p>Display connected (4-bit parallel).</p><pre>");
-    html += padTo16(lcdState.line1) + "\n" + padTo16(lcdState.line2);
-    html += F("</pre><p>JSON API: <code>GET /api/status</code> &middot; <code>POST /api/lcd</code></p></body></html>");
-    httpServer.send(200, "text/html", html);
-  });
+  httpServer.on("/", HTTP_GET, servePortalPage);
 
-  httpServer.on("/api/status", HTTP_OPTIONS, []() {
-    sendCorsHeaders();
-    httpServer.send(204);
-  });
+  // Standard OS Captive Portal detection endpoints (Android, iOS/macOS, Windows)
+  httpServer.on("/generate_204", HTTP_GET, handleCaptiveRedirect);
+  httpServer.on("/gen_204", HTTP_GET, handleCaptiveRedirect);
+  httpServer.on("/hotspot-detect.html", HTTP_GET, handleCaptiveRedirect);
+  httpServer.on("/library/test/success.html", HTTP_GET, handleCaptiveRedirect);
+  httpServer.on("/ncsi.txt", HTTP_GET, handleCaptiveRedirect);
+  httpServer.on("/connecttest.txt", HTTP_GET, handleCaptiveRedirect);
+  httpServer.on("/redirect", HTTP_GET, handleCaptiveRedirect);
+  httpServer.onNotFound(handleCaptiveRedirect);
 
+  httpServer.on("/api/status", HTTP_OPTIONS, []() { sendCorsHeaders(); httpServer.send(204); });
   httpServer.on("/api/status", HTTP_GET, []() {
     sendCorsHeaders();
-    httpServer.send(200, "application/json", buildStateJson("lcd_state"));
+    httpServer.send(200, "application/json", buildStateJson("net_state"));
   });
 
-  httpServer.on("/api/lcd", HTTP_OPTIONS, []() {
+  httpServer.on("/api/scan", HTTP_OPTIONS, []() { sendCorsHeaders(); httpServer.send(204); });
+  httpServer.on("/api/scan", HTTP_GET, []() {
     sendCorsHeaders();
-    httpServer.send(204);
+    httpServer.send(200, "application/json", buildScanJson());
   });
 
-  httpServer.on("/api/lcd", HTTP_POST, []() {
+  httpServer.on("/api/internet", HTTP_OPTIONS, []() { sendCorsHeaders(); httpServer.send(204); });
+  httpServer.on("/api/internet", HTTP_GET, []() {
     sendCorsHeaders();
-    String body = httpServer.arg("plain");
-    String err;
-    if (handleCommandJson(body, err)) {
-      httpServer.send(200, "application/json", buildStateJson("lcd_state"));
-    } else {
-      JsonDocument errDoc;
-      errDoc["ok"] = false;
-      errDoc["error"] = err;
-      String out;
-      serializeJson(errDoc, out);
-      httpServer.send(400, "application/json", out);
-    }
+    runInternetCheck();
+    httpServer.send(200, "application/json", buildStateJson("internet_checked"));
   });
 
-  httpServer.on("/api/wifi", HTTP_OPTIONS, []() {
-    sendCorsHeaders();
-    httpServer.send(204);
-  });
-
+  httpServer.on("/api/wifi", HTTP_OPTIONS, []() { sendCorsHeaders(); httpServer.send(204); });
   httpServer.on("/api/wifi", HTTP_POST, []() {
     sendCorsHeaders();
     JsonDocument doc;
-    DeserializationError parseErr = deserializeJson(doc, httpServer.arg("plain"));
-    if (parseErr) {
+    if (deserializeJson(doc, httpServer.arg("plain"))) {
       httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"Invalid JSON\"}");
       return;
     }
@@ -265,12 +340,31 @@ void setupHttpServer() {
     }
   });
 
+  httpServer.on("/api/wifi/forget", HTTP_OPTIONS, []() { sendCorsHeaders(); httpServer.send(204); });
+  httpServer.on("/api/wifi/forget", HTTP_POST, []() {
+    sendCorsHeaders();
+    String err;
+    handleCommandJson("{\"cmd\":\"forget_wifi\"}", err);
+    httpServer.send(200, "application/json", buildStateJson("wifi_forgotten"));
+  });
+
+  httpServer.on("/api/ap/off", HTTP_OPTIONS, []() { sendCorsHeaders(); httpServer.send(204); });
+  httpServer.on("/api/ap/off", HTTP_POST, []() {
+    sendCorsHeaders();
+    String err;
+    if (handleCommandJson("{\"cmd\":\"disable_ap\"}", err)) {
+      httpServer.send(200, "application/json", buildStateJson("ap_disabled"));
+    } else {
+      httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"" + err + "\"}");
+    }
+  });
+
   httpServer.begin();
 }
 
 void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length) {
   if (type == WStype_CONNECTED) {
-    String state = buildStateJson("lcd_state");
+    String state = buildStateJson("net_state");
     wsServer.sendTXT(num, state);
     return;
   }
@@ -295,9 +389,7 @@ void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t lengt
 void pollSerialCommands() {
   while (Serial.available() > 0) {
     char c = static_cast<char>(Serial.read());
-    if (c == '\r') {
-      continue;
-    }
+    if (c == '\r') continue;
     if (c == '\n') {
       serialRxBuffer.trim();
       if (serialRxBuffer.length() > 0) {
@@ -318,40 +410,62 @@ void pollSerialCommands() {
   }
 }
 
+void pollBootButtonForPortal() {
+  if (digitalRead(BOOT_BUTTON_PIN) == LOW) {
+    if (bootBtnDownSince == 0) {
+      bootBtnDownSince = millis();
+    } else if (!netState.apActive && millis() - bootBtnDownSince >= PORTAL_HOLD_MS) {
+      startCaptivePortalAp();
+      broadcastState("ap_enabled");
+    }
+  } else {
+    bootBtnDownSince = 0;
+  }
+}
+
 }  // namespace
 
 void setup() {
   pinMode(STATUS_LED_PIN, OUTPUT);
+  pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
   digitalWrite(STATUS_LED_PIN, LOW);
 
   Serial.begin(115200);
   delay(100);
 
-  // Initialize 16x2 parallel LCD in 4-bit mode and show "Hi" immediately
-  lcd.begin(LCD_COLS, LCD_ROWS);
-  lcd.clear();
-  lcdState.connected = true;
-  writeLcdLines(INITIAL_LINE_1, INITIAL_LINE_2, false);
-  digitalWrite(STATUS_LED_PIN, HIGH);
-
-  connectWifiFromPrefs();
+  initWifiOnBoot();
   setupHttpServer();
 
   wsServer.begin();
   wsServer.onEvent(onWebSocketEvent);
 
   broadcastState("boot");
-  lastSerialHeartbeatMs = millis();
+  lastTelemetryMs = millis();
+  netState.lastInternetCheckMs = millis();
 }
 
 void loop() {
+  if (netState.apActive) {
+    dnsServer.processNextRequest();
+  }
   httpServer.handleClient();
   wsServer.loop();
   pollSerialCommands();
+  pollBootButtonForPortal();
 
   const unsigned long now = millis();
-  if (now - lastSerialHeartbeatMs >= SERIAL_HEARTBEAT_MS) {
-    lastSerialHeartbeatMs = now;
+  if (now - netState.lastInternetCheckMs >= INTERNET_CHECK_MS) {
+    netState.lastInternetCheckMs = now;
+    if (WiFi.status() == WL_CONNECTED) {
+      runInternetCheck();
+    } else {
+      netState.internetOnline = false;
+      netState.internetLatencyMs = 0;
+    }
+  }
+
+  if (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
+    lastTelemetryMs = now;
     Serial.println(buildStateJson("heartbeat"));
   }
 }
