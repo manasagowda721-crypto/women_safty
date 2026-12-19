@@ -24,12 +24,14 @@ constexpr uint8_t STATUS_LED_PIN  = 2;   // Onboard Wi-Fi LED
 // Can also be toggled live from the local 192.168.4.1 portal (saved in NVS).
 constexpr bool DEFAULT_BUZZER_ACTIVE_HIGH = true;
 
-// Pulse Sensor Thresholds & Noise Immunity
-constexpr int PULSE_HIGH_BPM = 120;
+// Pulse Sensor Thresholds & DSP Noise Immunity
+constexpr int PULSE_HIGH_BPM = 130;
 constexpr int PULSE_LOW_BPM  = 45;
-constexpr int PULSE_JUMP_BPM = 35;
-constexpr int PULSE_MIN_AMPLITUDE = 250;  // Minimum peak-to-peak ADC swing for valid pulse
-constexpr unsigned long PULSE_ABNORMAL_HOLD_MS = 10000;
+constexpr int PULSE_JUMP_BPM = 40;
+constexpr int PULSE_MIN_AC_AMP = 25;             // Minimum AC pulse height after smoothing
+constexpr int PULSE_MAX_AC_AMP = 1800;           // Reject huge motion spikes / floating pin
+constexpr unsigned long PULSE_SETTLE_MS        = 6000;   // Finger settle time before abnormal check
+constexpr unsigned long PULSE_ABNORMAL_HOLD_MS = 12000;  // Sustained abnormal time before auto-SOS
 
 // Button Debounce & Boot Lockout
 constexpr unsigned long BUTTON_DEBOUNCE_MS      = 80;

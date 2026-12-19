@@ -42,17 +42,21 @@ struct NetState {
 struct PulseState {
   int bpm = 0;
   int baseline = 0;
-  int sigMin = 4095;
-  int sigMax = 0;
-  int threshold = 2000;
-  bool above = false;
+  int rawAdc = 0;
+  float fastAvg = 0.0f;
+  float dcAvg = 0.0f;
+  float acPeak = 0.0f;
+  bool initialized = false;
+  bool inPulse = false;
   bool abnormal = false;
-  uint8_t validBeatStreak = 0;
-  unsigned long lastBeatGapMs = 0;
+  unsigned long lastSampleMs = 0;
   unsigned long lastBeatMs = 0;
-  unsigned long lastWindowMs = 0;
+  unsigned long fingerSinceMs = 0;
   unsigned long abnormalSinceMs = 0;
   unsigned long lastBaselineTickMs = 0;
+  unsigned long ibiBuf[5] = {0, 0, 0, 0, 0};
+  uint8_t ibiCount = 0;
+  uint8_t ibiWriteIdx = 0;
 } pulse;
 
 struct GpsState {
@@ -239,72 +243,104 @@ void readGPS() {
   }
 }
 
+void resetPulseTracking() {
+  pulse.bpm = 0;
+  pulse.ibiCount = 0;
+  pulse.ibiWriteIdx = 0;
+  pulse.fingerSinceMs = 0;
+  pulse.abnormal = false;
+  pulse.abnormalSinceMs = 0;
+}
+
+unsigned long computeMedianIbi(const unsigned long* buf, uint8_t count, unsigned long& minVal, unsigned long& maxVal) {
+  unsigned long sorted[5];
+  for (uint8_t i = 0; i < count; ++i) sorted[i] = buf[i];
+  for (uint8_t i = 0; i < count; ++i) {
+    for (uint8_t j = i + 1; j < count; ++j) {
+      if (sorted[j] < sorted[i]) {
+        unsigned long tmp = sorted[i];
+        sorted[i] = sorted[j];
+        sorted[j] = tmp;
+      }
+    }
+  }
+  minVal = sorted[0];
+  maxVal = sorted[count - 1];
+  return sorted[count / 2];
+}
+
 /**
- * Multi-sampled pulse reader with floating-pin & rhythmic-beat rejection
- * so unconnected/noisy ADC pins never trigger faulty BPM or false SOS.
+ * 100 Hz AC-coupled PPG filter with hysteresis and 5-beat median IBI.
+ * Eliminates dicrotic-notch double counting, DC drift, and floating-pin noise.
  */
 void readPulse() {
+  const unsigned long now = millis();
+  if (now - pulse.lastSampleMs < 10) return;
+  pulse.lastSampleMs = now;
+
   long sum = 0;
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < 8; ++i) {
     sum += analogRead(PULSE_PIN);
   }
-  const int s = static_cast<int>(sum / 4);
-  const unsigned long now = millis();
+  const int raw = static_cast<int>(sum / 8);
+  pulse.rawAdc = raw;
 
-  pulse.sigMin = min(pulse.sigMin, s);
-  pulse.sigMax = max(pulse.sigMax, s);
-
-  if (now - pulse.lastWindowMs > 2000) {
-    const int amplitude = pulse.sigMax - pulse.sigMin;
-    const bool railedOrFloating = (pulse.sigMin < 150) || (pulse.sigMax > 3950);
-    if (!railedOrFloating && amplitude >= PULSE_MIN_AMPLITUDE) {
-      pulse.threshold = pulse.sigMin + (amplitude * 6) / 10;
-    } else {
-      pulse.bpm = 0;
-      pulse.validBeatStreak = 0;
-      pulse.lastBeatGapMs = 0;
-      pulse.threshold = 4095;
-    }
-    pulse.sigMin = 4095;
-    pulse.sigMax = 0;
-    pulse.lastWindowMs = now;
+  if (!pulse.initialized) {
+    pulse.fastAvg = static_cast<float>(raw);
+    pulse.dcAvg = static_cast<float>(raw);
+    pulse.initialized = true;
+    return;
   }
 
-  if (!pulse.above && s > pulse.threshold && (now - pulse.lastBeatMs > 320)) {
-    pulse.above = true;
+  // Smooth fast PPG wave and track slow DC baseline
+  pulse.fastAvg = (pulse.fastAvg * 0.72f) + (raw * 0.28f);
+  pulse.dcAvg = (pulse.dcAvg * 0.97f) + (raw * 0.03f);
+  const float ac = pulse.fastAvg - pulse.dcAvg;
+
+  // Decay rolling peak slowly so threshold adapts smoothly to finger pressure
+  pulse.acPeak *= 0.988f;
+  if (ac > pulse.acPeak && ac < static_cast<float>(PULSE_MAX_AC_AMP)) {
+    pulse.acPeak = (pulse.acPeak * 0.5f) + (ac * 0.5f);
+  }
+
+  const float trigHigh = max(static_cast<float>(PULSE_MIN_AC_AMP), pulse.acPeak * 0.55f);
+  const float trigLow = max(8.0f, pulse.acPeak * 0.20f);
+
+  // Reject motion spikes / unconnected railed signals
+  if (ac > static_cast<float>(PULSE_MAX_AC_AMP) || ac < -static_cast<float>(PULSE_MAX_AC_AMP)) {
+    pulse.inPulse = false;
+    return;
+  }
+
+  if (!pulse.inPulse && ac > trigHigh && (now - pulse.lastBeatMs > 420)) {
+    pulse.inPulse = true;
     const unsigned long gap = now - pulse.lastBeatMs;
     pulse.lastBeatMs = now;
 
-    if (gap >= 330 && gap <= 1400) {  // 42..180 BPM physical range
-      const bool rhythmic =
-          (pulse.lastBeatGapMs == 0) ||
-          (abs(static_cast<long>(gap) - static_cast<long>(pulse.lastBeatGapMs)) <
-           static_cast<long>(pulse.lastBeatGapMs / 4));
+    // Accept realistic human IBI (420ms..1400ms => 43..143 BPM)
+    if (gap >= 420 && gap <= 1400) {
+      pulse.ibiBuf[pulse.ibiWriteIdx] = gap;
+      pulse.ibiWriteIdx = (pulse.ibiWriteIdx + 1) % 5;
+      if (pulse.ibiCount < 5) pulse.ibiCount++;
 
-      if (rhythmic) {
-        if (pulse.validBeatStreak < 10) pulse.validBeatStreak++;
-      } else {
-        pulse.validBeatStreak = 1;
+      if (pulse.ibiCount >= 4) {
+        unsigned long minIbi = 0;
+        unsigned long maxIbi = 0;
+        const unsigned long medIbi = computeMedianIbi(pulse.ibiBuf, pulse.ibiCount, minIbi, maxIbi);
+        // Require consistent rhythm across recent beats before trusting BPM
+        if (medIbi > 0 && (maxIbi - minIbi) <= (medIbi * 45 / 100)) {
+          const int instantBpm = static_cast<int>(60000UL / medIbi);
+          pulse.bpm = pulse.bpm ? (pulse.bpm * 3 + instantBpm) / 4 : instantBpm;
+          if (pulse.fingerSinceMs == 0) pulse.fingerSinceMs = now;
+        }
       }
-      pulse.lastBeatGapMs = gap;
-
-      // Only publish BPM once 4 consecutive rhythmic beats confirm a real finger
-      if (pulse.validBeatStreak >= 4) {
-        const int instantBpm = static_cast<int>(60000 / gap);
-        pulse.bpm = pulse.bpm ? (pulse.bpm * 3 + instantBpm) / 4 : instantBpm;
-      }
-    } else {
-      pulse.validBeatStreak = 0;
-      pulse.lastBeatGapMs = 0;
     }
+  } else if (pulse.inPulse && ac < trigLow) {
+    pulse.inPulse = false;
   }
-  if (s < pulse.threshold - 50) {
-    pulse.above = false;
-  }
+
   if (now - pulse.lastBeatMs > 3000) {
-    pulse.bpm = 0;
-    pulse.validBeatStreak = 0;
-    pulse.lastBeatGapMs = 0;
+    resetPulseTracking();
   }
 }
 
@@ -370,6 +406,7 @@ String buildStateJson(const char* eventName = "net_state") {
   JsonObject pObj = doc["pulse"].to<JsonObject>();
   pObj["bpm"] = bpmSnap;
   pObj["baseline"] = baseSnap;
+  pObj["rawAdc"] = pulse.rawAdc;
   pObj["fingerDetected"] = (bpmSnap > 0);
   pObj["abnormal"] = abnSnap;
 
@@ -529,6 +566,7 @@ String buildCloudTelemetryPayload(bool onlineFlag) {
   JsonObject pObj = doc["pulse"].to<JsonObject>();
   pObj["bpm"] = bpmSnap;
   pObj["baseline"] = baseSnap;
+  pObj["rawAdc"] = pulse.rawAdc;
   pObj["fingerDetected"] = (bpmSnap > 0);
   pObj["abnormal"] = abnSnap;
 
@@ -1073,7 +1111,8 @@ void evaluatePulseSafety() {
   if (sos.active) return;
 
   const unsigned long now = millis();
-  const bool validFinger = (pulse.bpm > 0 && pulse.validBeatStreak >= 4);
+  const bool validFinger =
+      (pulse.bpm > 0 && pulse.fingerSinceMs > 0 && (now - pulse.fingerSinceMs >= PULSE_SETTLE_MS));
   const bool abnormalNow =
       validFinger &&
       (pulse.bpm > PULSE_HIGH_BPM || pulse.bpm < PULSE_LOW_BPM ||
@@ -1083,7 +1122,7 @@ void evaluatePulseSafety() {
 
   if (!abnormalNow) {
     pulse.abnormalSinceMs = 0;
-    if (validFinger && (now - pulse.lastBaselineTickMs >= 1000)) {
+    if (pulse.bpm > 0 && (now - pulse.lastBaselineTickMs >= 1000)) {
       pulse.lastBaselineTickMs = now;
       pulse.baseline = pulse.baseline ? (pulse.baseline * 19 + pulse.bpm) / 20 : pulse.bpm;
     }
