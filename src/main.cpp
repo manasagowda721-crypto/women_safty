@@ -23,17 +23,20 @@ WebSocketsServer wsServer(WS_PORT);
 Preferences prefs;
 TinyGPSPlus gps;
 
-// Shared state protected by stateMux when accessed from Core 0 cloud task
 portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
 
 struct NetState {
   bool apActive = false;
+  bool staConnecting = false;
   bool internetOnline = false;
   unsigned long internetLatencyMs = 0;
-  unsigned long lastInternetCheckMs = 0;
   bool cloudSynced = false;
   int cloudHttpCode = 0;
   bool ntpConfigured = false;
+  String pendingSsid = "";
+  String pendingPass = "";
+  bool pendingConnectRequest = false;
+  unsigned long connectStartedMs = 0;
 } netState;
 
 struct PulseState {
@@ -44,6 +47,8 @@ struct PulseState {
   int threshold = 2000;
   bool above = false;
   bool abnormal = false;
+  uint8_t validBeatStreak = 0;
+  unsigned long lastBeatGapMs = 0;
   unsigned long lastBeatMs = 0;
   unsigned long lastWindowMs = 0;
   unsigned long abnormalSinceMs = 0;
@@ -56,7 +61,7 @@ struct GpsState {
   double lat = 0.0;
   double lng = 0.0;
   uint32_t satellites = 0;
-  uint64_t lastFixEpoch = 0;  // Unix seconds when fix was recorded
+  uint64_t lastFixEpoch = 0;
   String lastFixIso = "";
   unsigned long lastLiveUpdateMs = 0;
   unsigned long lastSavedMs = 0;
@@ -69,24 +74,35 @@ struct SosState {
   String reason = "";
   String pendingMacroDroidMsg = "";
   unsigned long lastMacroDroidTryMs = 0;
-  unsigned long sosBtnDownSince = 0;
-  bool sosBtnHandledHold = false;
 } sos;
+
+// Debounced push-button state machine (GPIO 4)
+struct ButtonState {
+  bool lastRaw = HIGH;
+  bool stableState = HIGH;
+  unsigned long lastChangeMs = 0;
+} sosBtn;
 
 enum RemoteCmd : uint8_t { CMD_NONE = 0, CMD_SOS_START = 1, CMD_SOS_STOP = 2 };
 volatile RemoteCmd pendingRemoteCmd = CMD_NONE;
 volatile bool cloudSyncRequested = false;
 
+bool buzzerActiveHigh = DEFAULT_BUZZER_ACTIVE_HIGH;
+bool buzzerOutputState = false;
+String cachedScanNetworksJson = "[]";
+bool asyncScanInProgress = false;
+
 String serialRxBuffer;
 unsigned long lastTelemetryMs = 0;
 unsigned long bootBtnDownSince = 0;
-bool buzzerOutputState = false;
 
-void buzz(bool on) {
-  if (buzzerOutputState == on) return;
+void applyBuzzerOutput(bool on, bool forceWrite = false) {
+  if (!forceWrite && buzzerOutputState == on) return;
   buzzerOutputState = on;
 #if ACTIVE_BUZZER
-  digitalWrite(BUZZER_PIN, on ? HIGH : LOW);
+  const uint8_t activeLevel = buzzerActiveHigh ? HIGH : LOW;
+  const uint8_t idleLevel = buzzerActiveHigh ? LOW : HIGH;
+  digitalWrite(BUZZER_PIN, on ? activeLevel : idleLevel);
 #else
   if (on) {
     tone(BUZZER_PIN, 2700);
@@ -101,12 +117,26 @@ void buzz(bool on) {
  */
 void updateBuzzerPattern() {
   if (!sos.active) {
-    buzz(false);
+    applyBuzzerOutput(false);
     return;
   }
   const unsigned long phase = millis() % 1000;
   const bool on = (phase < 160) || (phase >= 280 && phase < 440);
-  buzz(on);
+  applyBuzzerOutput(on);
+}
+
+void loadConfigFromNvs() {
+  prefs.begin("cfg", true);
+  buzzerActiveHigh = prefs.getBool("buzzHigh", DEFAULT_BUZZER_ACTIVE_HIGH);
+  prefs.end();
+}
+
+void saveBuzzerPolarity(bool activeHigh) {
+  buzzerActiveHigh = activeHigh;
+  prefs.begin("cfg", false);
+  prefs.putBool("buzzHigh", activeHigh);
+  prefs.end();
+  applyBuzzerOutput(buzzerOutputState, true);
 }
 
 uint64_t getCurrentUnixEpoch() {
@@ -209,18 +239,30 @@ void readGPS() {
   }
 }
 
+/**
+ * Multi-sampled pulse reader with floating-pin & rhythmic-beat rejection
+ * so unconnected/noisy ADC pins never trigger faulty BPM or false SOS.
+ */
 void readPulse() {
-  const int s = analogRead(PULSE_PIN);
+  long sum = 0;
+  for (int i = 0; i < 4; ++i) {
+    sum += analogRead(PULSE_PIN);
+  }
+  const int s = static_cast<int>(sum / 4);
   const unsigned long now = millis();
 
   pulse.sigMin = min(pulse.sigMin, s);
   pulse.sigMax = max(pulse.sigMax, s);
 
   if (now - pulse.lastWindowMs > 2000) {
-    if (pulse.sigMax - pulse.sigMin > 100) {
-      pulse.threshold = pulse.sigMin + (pulse.sigMax - pulse.sigMin) * 6 / 10;
+    const int amplitude = pulse.sigMax - pulse.sigMin;
+    const bool railedOrFloating = (pulse.sigMin < 150) || (pulse.sigMax > 3950);
+    if (!railedOrFloating && amplitude >= PULSE_MIN_AMPLITUDE) {
+      pulse.threshold = pulse.sigMin + (amplitude * 6) / 10;
     } else {
       pulse.bpm = 0;
+      pulse.validBeatStreak = 0;
+      pulse.lastBeatGapMs = 0;
       pulse.threshold = 4095;
     }
     pulse.sigMin = 4095;
@@ -228,13 +270,32 @@ void readPulse() {
     pulse.lastWindowMs = now;
   }
 
-  if (!pulse.above && s > pulse.threshold && (now - pulse.lastBeatMs > 300)) {
+  if (!pulse.above && s > pulse.threshold && (now - pulse.lastBeatMs > 320)) {
     pulse.above = true;
     const unsigned long gap = now - pulse.lastBeatMs;
     pulse.lastBeatMs = now;
-    if (gap < 1500) {
-      const int instantBpm = static_cast<int>(60000 / gap);
-      pulse.bpm = pulse.bpm ? (pulse.bpm * 3 + instantBpm) / 4 : instantBpm;
+
+    if (gap >= 330 && gap <= 1400) {  // 42..180 BPM physical range
+      const bool rhythmic =
+          (pulse.lastBeatGapMs == 0) ||
+          (abs(static_cast<long>(gap) - static_cast<long>(pulse.lastBeatGapMs)) <
+           static_cast<long>(pulse.lastBeatGapMs / 4));
+
+      if (rhythmic) {
+        if (pulse.validBeatStreak < 10) pulse.validBeatStreak++;
+      } else {
+        pulse.validBeatStreak = 1;
+      }
+      pulse.lastBeatGapMs = gap;
+
+      // Only publish BPM once 4 consecutive rhythmic beats confirm a real finger
+      if (pulse.validBeatStreak >= 4) {
+        const int instantBpm = static_cast<int>(60000 / gap);
+        pulse.bpm = pulse.bpm ? (pulse.bpm * 3 + instantBpm) / 4 : instantBpm;
+      }
+    } else {
+      pulse.validBeatStreak = 0;
+      pulse.lastBeatGapMs = 0;
     }
   }
   if (s < pulse.threshold - 50) {
@@ -242,6 +303,8 @@ void readPulse() {
   }
   if (now - pulse.lastBeatMs > 3000) {
     pulse.bpm = 0;
+    pulse.validBeatStreak = 0;
+    pulse.lastBeatGapMs = 0;
   }
 }
 
@@ -288,6 +351,7 @@ String buildStateJson(const char* eventName = "net_state") {
   const uint64_t epochSnap = gpsState.lastFixEpoch;
   const String isoSnap = gpsState.lastFixIso;
   const bool apActiveSnap = netState.apActive;
+  const bool staConnSnap = netState.staConnecting;
   const bool inetSnap = netState.internetOnline;
   const unsigned long latMsSnap = netState.internetLatencyMs;
   const bool cloudSnap = netState.cloudSynced;
@@ -301,6 +365,7 @@ String buildStateJson(const char* eventName = "net_state") {
   doc["uptimeMs"] = millis();
   doc["sosActive"] = sosActiveSnap;
   doc["sosReason"] = sosReasonSnap;
+  doc["buzzerActiveHigh"] = buzzerActiveHigh;
 
   JsonObject pObj = doc["pulse"].to<JsonObject>();
   pObj["bpm"] = bpmSnap;
@@ -323,6 +388,7 @@ String buildStateJson(const char* eventName = "net_state") {
   wifi["apSsid"] = AP_SSID;
   wifi["apIp"] = apActiveSnap ? WiFi.softAPIP().toString() : "";
   wifi["staConnected"] = (WiFi.status() == WL_CONNECTED);
+  wifi["staConnecting"] = staConnSnap;
   wifi["staSsid"] = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : "";
   wifi["staIp"] = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "";
   wifi["rssi"] = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
@@ -362,13 +428,8 @@ void triggerSos(const String& reason) {
   } else {
     sms += " Location: GPS not fixed yet.";
   }
-
-  if (!sendMacroDroidSms(sms)) {
-    sos.pendingMacroDroidMsg = sms;
-    sos.lastMacroDroidTryMs = millis();
-  } else {
-    sos.pendingMacroDroidMsg = "";
-  }
+  sos.pendingMacroDroidMsg = sms;
+  sos.lastMacroDroidTryMs = 0;  // Send via non-blocking retry loop
 
   cloudSyncRequested = true;
   broadcastLocalState("sos_started");
@@ -384,7 +445,7 @@ void stopSos() {
   portEXIT_CRITICAL(&stateMux);
 
   sos.pendingMacroDroidMsg = "";
-  buzz(false);
+  applyBuzzerOutput(false, true);
   digitalWrite(LED_ALERT_PIN, LOW);
   digitalWrite(LED_OK_PIN, HIGH);
 
@@ -398,7 +459,7 @@ void sendCorsHeaders() {
   httpServer.sendHeader("Access-Control-Allow-Headers", "Content-Type");
 }
 
-void runInternetCheck() {
+void runInternetCheckOnWorker() {
   if (WiFi.status() != WL_CONNECTED) {
     portENTER_CRITICAL(&stateMux);
     netState.internetOnline = false;
@@ -426,7 +487,7 @@ void runInternetCheck() {
                 INTERNET_TEST_PATH, INTERNET_TEST_HOST);
   unsigned long waitStart = millis();
   while (client.connected() && !client.available() && millis() - waitStart < 2500) {
-    delay(10);
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
   const bool ok = client.available() > 0;
   const unsigned long lat = ok ? (millis() - startMs) : 0;
@@ -513,27 +574,46 @@ bool postCloudHeartbeat(bool onlineFlag = true) {
 }
 
 /**
- * Core 0 FreeRTOS Task: streams remote SOS commands from GitHub Pages & sends heartbeats.
+ * Core 0 FreeRTOS Task: checks Internet reachability, streams ONLY future remote SOS
+ * commands (omitting `since=` on connect to avoid stale replay), and sends heartbeats.
  */
 void cloudWorkerTask(void* /*param*/) {
   WiFiClientSecure cmdStream;
   cmdStream.setInsecure();
   String lastProcessedCmdId = "";
   String lineBuf = "";
+  unsigned long lastInetCheckMs = 0;
   unsigned long lastBeatMs = 0;
 
   for (;;) {
-    if (WiFi.status() != WL_CONNECTED || !netState.internetOnline) {
+    if (WiFi.status() != WL_CONNECTED) {
       if (cmdStream.connected()) cmdStream.stop();
+      portENTER_CRITICAL(&stateMux);
+      netState.internetOnline = false;
+      netState.internetLatencyMs = 0;
+      netState.cloudSynced = false;
+      portEXIT_CRITICAL(&stateMux);
       vTaskDelay(pdMS_TO_TICKS(500));
       continue;
     }
 
-    // Keep persistent HTTPS command stream open for sub-second SOS response
+    const unsigned long now = millis();
+    if (lastInetCheckMs == 0 || cloudSyncRequested || (now - lastInetCheckMs >= INTERNET_CHECK_MS)) {
+      lastInetCheckMs = now;
+      runInternetCheckOnWorker();
+    }
+
+    if (!netState.internetOnline) {
+      if (cmdStream.connected()) cmdStream.stop();
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+
+    // Stream ONLY new commands arriving after connection opens (no historical replay on boot)
     if (!cmdStream.connected()) {
       if (cmdStream.connect(CLOUD_CMD_HOST, 443)) {
-        String query = lastProcessedCmdId.isEmpty() ? "since=10s" : ("since=" + lastProcessedCmdId);
-        cmdStream.printf("GET /%s/json?%s HTTP/1.1\r\nHost: %s\r\nAccept: application/x-ndjson\r\nConnection: keep-alive\r\n\r\n",
+        const String query = lastProcessedCmdId.isEmpty() ? "" : ("?since=" + lastProcessedCmdId);
+        cmdStream.printf("GET /%s/json%s HTTP/1.1\r\nHost: %s\r\nAccept: application/x-ndjson\r\nConnection: keep-alive\r\n\r\n",
                          CLOUD_CMD_TOPIC, query.c_str(), CLOUD_CMD_HOST);
         lineBuf = "";
       } else {
@@ -572,10 +652,9 @@ void cloudWorkerTask(void* /*param*/) {
       }
     }
 
-    const unsigned long now = millis();
-    if (cloudSyncRequested || (now - lastBeatMs >= CLOUD_HEARTBEAT_MS)) {
+    if (cloudSyncRequested || (millis() - lastBeatMs >= CLOUD_HEARTBEAT_MS)) {
       cloudSyncRequested = false;
-      lastBeatMs = now;
+      lastBeatMs = millis();
       if (ESP.getFreeHeap() < 90000 && cmdStream.connected()) {
         cmdStream.stop();
       }
@@ -586,73 +665,27 @@ void cloudWorkerTask(void* /*param*/) {
   }
 }
 
-void startCaptivePortalAp() {
-  if (netState.apActive) return;
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(AP_SSID);
-  delay(100);
-  dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
-  netState.apActive = true;
+void triggerAsyncWifiScan() {
+  if (asyncScanInProgress) return;
+  WiFi.scanDelete();
+  if (WiFi.scanNetworks(true, false) == WIFI_SCAN_RUNNING) {
+    asyncScanInProgress = true;
+  }
 }
 
-void stopCaptivePortalAp() {
-  if (!netState.apActive) return;
-  dnsServer.stop();
-  WiFi.softAPdisconnect(true);
-  WiFi.mode(WIFI_STA);
-  netState.apActive = false;
-}
+void updateAsyncWifiScanCache() {
+  if (!asyncScanInProgress) return;
+  const int count = WiFi.scanComplete();
+  if (count == WIFI_SCAN_RUNNING) return;
 
-bool connectStationWifi(const String& ssid, const String& password) {
-  if (ssid.isEmpty()) return false;
-  WiFi.setSleep(false);
-  WiFi.begin(ssid.c_str(), password.c_str());
-
-  const unsigned long startAttempt = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < WIFI_CONNECT_TIMEOUT_MS) {
-    dnsServer.processNextRequest();
-    updateBuzzerPattern();
-    delay(100);
+  asyncScanInProgress = false;
+  if (count < 0) {
+    WiFi.scanDelete();
+    return;
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
-    digitalWrite(STATUS_LED_PIN, HIGH);
-    MDNS.begin(MDNS_HOSTNAME);
-    runInternetCheck();
-    cloudSyncRequested = true;
-    return true;
-  }
-
-  digitalWrite(STATUS_LED_PIN, LOW);
-  portENTER_CRITICAL(&stateMux);
-  netState.internetOnline = false;
-  netState.internetLatencyMs = 0;
-  portEXIT_CRITICAL(&stateMux);
-  return false;
-}
-
-void initWifiOnBoot() {
-  prefs.begin("wifi", true);
-  String savedSsid = prefs.getString("ssid", "");
-  String savedPass = prefs.getString("pass", "");
-  prefs.end();
-
-  if (!savedSsid.isEmpty()) {
-    WiFi.mode(WIFI_STA);
-    if (connectStationWifi(savedSsid, savedPass)) {
-      netState.apActive = false;
-      return;
-    }
-  }
-  startCaptivePortalAp();
-  MDNS.begin(MDNS_HOSTNAME);
-}
-
-String buildScanJson() {
-  int count = WiFi.scanNetworks(false, false);
   JsonDocument doc;
-  JsonArray arr = doc["networks"].to<JsonArray>();
-
+  JsonArray arr = doc.to<JsonArray>();
   for (int i = 0; i < count; ++i) {
     String ssid = WiFi.SSID(i);
     if (ssid.isEmpty()) continue;
@@ -671,10 +704,86 @@ String buildScanJson() {
     net["open"] = (WiFi.encryptionType(i) == WIFI_AUTH_OPEN);
   }
   WiFi.scanDelete();
+  serializeJson(doc, cachedScanNetworksJson);
+}
 
-  String out;
-  serializeJson(doc, out);
-  return out;
+void startCaptivePortalAp() {
+  if (!netState.apActive) {
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAP(AP_SSID);
+    delay(100);
+    dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
+    netState.apActive = true;
+  }
+  triggerAsyncWifiScan();
+}
+
+void stopCaptivePortalAp() {
+  if (!netState.apActive) return;
+  dnsServer.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  netState.apActive = false;
+}
+
+void startStationConnectNonBlocking(const String& ssid, const String& password) {
+  netState.pendingSsid = ssid;
+  netState.pendingPass = password;
+  netState.pendingConnectRequest = true;
+}
+
+void processPendingWifiConnect() {
+  if (netState.pendingConnectRequest) {
+    netState.pendingConnectRequest = false;
+    netState.staConnecting = true;
+    netState.connectStartedMs = millis();
+    WiFi.setSleep(false);
+    WiFi.begin(netState.pendingSsid.c_str(), netState.pendingPass.c_str());
+    return;
+  }
+
+  if (!netState.staConnecting) return;
+
+  if (WiFi.status() == WL_CONNECTED) {
+    netState.staConnecting = false;
+    digitalWrite(STATUS_LED_PIN, HIGH);
+    MDNS.begin(MDNS_HOSTNAME);
+    cloudSyncRequested = true;
+    broadcastLocalState("wifi_connected");
+    return;
+  }
+
+  if (millis() - netState.connectStartedMs >= WIFI_CONNECT_TIMEOUT_MS) {
+    netState.staConnecting = false;
+    digitalWrite(STATUS_LED_PIN, LOW);
+    broadcastLocalState("wifi_failed");
+  }
+}
+
+void initWifiOnBoot() {
+  prefs.begin("wifi", true);
+  String savedSsid = prefs.getString("ssid", "");
+  String savedPass = prefs.getString("pass", "");
+  prefs.end();
+
+  if (!savedSsid.isEmpty()) {
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.begin(savedSsid.c_str(), savedPass.c_str());
+    const unsigned long startAttempt = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < WIFI_CONNECT_TIMEOUT_MS) {
+      delay(100);
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+      digitalWrite(STATUS_LED_PIN, HIGH);
+      MDNS.begin(MDNS_HOSTNAME);
+      netState.apActive = false;
+      cloudSyncRequested = true;
+      return;
+    }
+  }
+  startCaptivePortalAp();
+  MDNS.begin(MDNS_HOSTNAME);
 }
 
 bool handleCommandJson(const String& rawJson, String& errorOut) {
@@ -699,9 +808,8 @@ bool handleCommandJson(const String& rawJson, String& errorOut) {
     return true;
   }
   if (cmd == "internet_check") {
-    runInternetCheck();
     cloudSyncRequested = true;
-    broadcastLocalState("internet_checked");
+    broadcastLocalState("internet_check_queued");
     return true;
   }
   if (cmd == "disable_ap") {
@@ -714,9 +822,6 @@ bool handleCommandJson(const String& rawJson, String& errorOut) {
     return true;
   }
   if (cmd == "forget_wifi") {
-    if (WiFi.status() == WL_CONNECTED && netState.internetOnline) {
-      postCloudHeartbeat(false);
-    }
     prefs.begin("wifi", false);
     prefs.clear();
     prefs.end();
@@ -742,8 +847,7 @@ bool handleCommandJson(const String& rawJson, String& errorOut) {
     prefs.putString("ssid", ssid);
     prefs.putString("pass", pass);
     prefs.end();
-    connectStationWifi(ssid, pass);
-    broadcastLocalState("wifi_updated");
+    startStationConnectNonBlocking(ssid, pass);
     return true;
   }
 
@@ -751,28 +855,48 @@ bool handleCommandJson(const String& rawJson, String& errorOut) {
   return false;
 }
 
+String stripPortFromHost(String host) {
+  int colonIdx = host.indexOf(':');
+  if (colonIdx > 0) host = host.substring(0, colonIdx);
+  host.toLowerCase();
+  return host;
+}
+
 void servePortalPage() {
   sendCorsHeaders();
+  httpServer.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   httpServer.send_P(200, "text/html", PORTAL_HTML);
 }
 
 void handleCaptiveRedirect() {
-  if (netState.apActive && httpServer.hostHeader() != WiFi.softAPIP().toString()) {
-    httpServer.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
-    httpServer.send(302, "text/plain", "");
+  const String host = stripPortFromHost(httpServer.hostHeader());
+  const String apIp = WiFi.softAPIP().toString();
+  const String staIp = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "";
+  const String mdnsHost = String(MDNS_HOSTNAME) + ".local";
+
+  if (!netState.apActive || host == apIp || (!staIp.isEmpty() && host == staIp) || host == mdnsHost) {
+    servePortalPage();
     return;
   }
-  servePortalPage();
+
+  httpServer.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  httpServer.sendHeader("Location", String("http://") + apIp + "/", true);
+  httpServer.send(302, "text/plain", "");
 }
 
 void setupHttpServer() {
   httpServer.on("/", HTTP_GET, servePortalPage);
+  httpServer.on("/favicon.ico", HTTP_GET, []() { httpServer.send(204); });
+
+  // Standard OS Captive Portal probes (Android, iOS/macOS, Windows)
   httpServer.on("/generate_204", HTTP_GET, handleCaptiveRedirect);
   httpServer.on("/gen_204", HTTP_GET, handleCaptiveRedirect);
   httpServer.on("/hotspot-detect.html", HTTP_GET, handleCaptiveRedirect);
   httpServer.on("/library/test/success.html", HTTP_GET, handleCaptiveRedirect);
   httpServer.on("/ncsi.txt", HTTP_GET, handleCaptiveRedirect);
   httpServer.on("/connecttest.txt", HTTP_GET, handleCaptiveRedirect);
+  httpServer.on("/success.txt", HTTP_GET, handleCaptiveRedirect);
+  httpServer.on("/canonical.html", HTTP_GET, handleCaptiveRedirect);
   httpServer.on("/redirect", HTTP_GET, handleCaptiveRedirect);
   httpServer.onNotFound(handleCaptiveRedirect);
 
@@ -785,15 +909,28 @@ void setupHttpServer() {
   httpServer.on("/api/scan", HTTP_OPTIONS, []() { sendCorsHeaders(); httpServer.send(204); });
   httpServer.on("/api/scan", HTTP_GET, []() {
     sendCorsHeaders();
-    httpServer.send(200, "application/json", buildScanJson());
+    if (httpServer.hasArg("refresh") || (!asyncScanInProgress && cachedScanNetworksJson == "[]")) {
+      triggerAsyncWifiScan();
+    }
+    updateAsyncWifiScanCache();
+    String out = "{\"scanning\":";
+    out += asyncScanInProgress ? "true" : "false";
+    out += ",\"networks\":" + cachedScanNetworksJson + "}";
+    httpServer.send(200, "application/json", out);
   });
 
   httpServer.on("/api/internet", HTTP_OPTIONS, []() { sendCorsHeaders(); httpServer.send(204); });
   httpServer.on("/api/internet", HTTP_GET, []() {
     sendCorsHeaders();
-    runInternetCheck();
     cloudSyncRequested = true;
     httpServer.send(200, "application/json", buildStateJson("internet_checked"));
+  });
+
+  httpServer.on("/api/buzzer/polarity", HTTP_OPTIONS, []() { sendCorsHeaders(); httpServer.send(204); });
+  httpServer.on("/api/buzzer/polarity", HTTP_POST, []() {
+    sendCorsHeaders();
+    saveBuzzerPolarity(!buzzerActiveHigh);
+    httpServer.send(200, "application/json", buildStateJson("buzzer_polarity_updated"));
   });
 
   httpServer.on("/api/sos", HTTP_OPTIONS, []() { sendCorsHeaders(); httpServer.send(204); });
@@ -826,7 +963,8 @@ void setupHttpServer() {
     serializeJson(doc, rewritten);
     String err;
     if (handleCommandJson(rewritten, err)) {
-      httpServer.send(200, "application/json", buildStateJson("wifi_updated"));
+      // Respond FIRST while AP radio is undisturbed, then loop() initiates STA connect
+      httpServer.send(200, "application/json", buildStateJson("wifi_connecting"));
     } else {
       httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"" + err + "\"}");
     }
@@ -865,14 +1003,7 @@ void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t lengt
     msg.reserve(length);
     for (size_t i = 0; i < length; ++i) msg += static_cast<char>(payload[i]);
     String err;
-    if (!handleCommandJson(msg, err)) {
-      JsonDocument errDoc;
-      errDoc["event"] = "error";
-      errDoc["error"] = err;
-      String out;
-      serializeJson(errDoc, out);
-      wsServer.sendTXT(num, out);
-    }
+    handleCommandJson(msg, err);
   }
 }
 
@@ -893,32 +1024,36 @@ void pollSerialCommands() {
   }
 }
 
+/**
+ * Single-press toggle on GPIO 4 with 80ms debounce & boot lockout to prevent EMI false triggers.
+ */
 void pollPhysicalButtons() {
   const unsigned long now = millis();
+  if (now < BOOT_SAFETY_LOCKOUT_MS) {
+    sosBtn.lastRaw = digitalRead(SOS_BUTTON_PIN);
+    sosBtn.stableState = HIGH;
+    sosBtn.lastChangeMs = now;
+    return;
+  }
 
-  // Physical SOS / Cancel button (GPIO 4)
-  if (digitalRead(SOS_BUTTON_PIN) == LOW) {
-    if (sos.sosBtnDownSince == 0) {
-      sos.sosBtnDownSince = now;
-      sos.sosBtnHandledHold = false;
-    } else if (!sos.sosBtnHandledHold) {
-      if (sos.active && (now - sos.sosBtnDownSince >= SOS_STOP_HOLD_MS)) {
-        sos.sosBtnHandledHold = true;
+  const bool raw = digitalRead(SOS_BUTTON_PIN);
+  if (raw != sosBtn.lastRaw) {
+    sosBtn.lastRaw = raw;
+    sosBtn.lastChangeMs = now;
+  } else if ((now - sosBtn.lastChangeMs >= BUTTON_DEBOUNCE_MS) && (raw != sosBtn.stableState)) {
+    sosBtn.stableState = raw;
+    // Trigger/stop ONLY on a clean debounced falling edge (HIGH -> LOW)
+    if (sosBtn.stableState == LOW) {
+      if (sos.active) {
         stopSos();
-      } else if (!sos.active && (now - sos.sosBtnDownSince >= 50)) {
-        sos.sosBtnHandledHold = true;
-        if (pulse.abnormalSinceMs > 0) {
-          pulse.abnormalSinceMs = 0;
-          pulse.abnormal = false;
-          pulse.baseline = 0;
-        } else {
-          triggerSos("SOS button pressed");
-        }
+      } else if (pulse.abnormalSinceMs > 0) {
+        pulse.abnormalSinceMs = 0;
+        pulse.abnormal = false;
+        pulse.baseline = 0;
+      } else {
+        triggerSos("SOS button pressed");
       }
     }
-  } else {
-    sos.sosBtnDownSince = 0;
-    sos.sosBtnHandledHold = false;
   }
 
   // BOOT button (GPIO 0) held 2s -> reopen Captive Portal AP
@@ -938,8 +1073,9 @@ void evaluatePulseSafety() {
   if (sos.active) return;
 
   const unsigned long now = millis();
+  const bool validFinger = (pulse.bpm > 0 && pulse.validBeatStreak >= 4);
   const bool abnormalNow =
-      pulse.bpm > 0 &&
+      validFinger &&
       (pulse.bpm > PULSE_HIGH_BPM || pulse.bpm < PULSE_LOW_BPM ||
        (pulse.baseline > 0 && (pulse.bpm - pulse.baseline > PULSE_JUMP_BPM)));
 
@@ -947,7 +1083,7 @@ void evaluatePulseSafety() {
 
   if (!abnormalNow) {
     pulse.abnormalSinceMs = 0;
-    if (pulse.bpm > 0 && (now - pulse.lastBaselineTickMs >= 1000)) {
+    if (validFinger && (now - pulse.lastBaselineTickMs >= 1000)) {
       pulse.lastBaselineTickMs = now;
       pulse.baseline = pulse.baseline ? (pulse.baseline * 19 + pulse.bpm) / 20 : pulse.bpm;
     }
@@ -965,6 +1101,8 @@ void evaluatePulseSafety() {
 }  // namespace
 
 void setup() {
+  loadConfigFromNvs();
+
   pinMode(SOS_BUTTON_PIN, INPUT_PULLUP);
   pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
   pinMode(BUZZER_PIN, OUTPUT);
@@ -972,7 +1110,8 @@ void setup() {
   pinMode(LED_ALERT_PIN, OUTPUT);
   pinMode(STATUS_LED_PIN, OUTPUT);
 
-  buzz(false);
+  // Force explicit OFF level immediately so buzzer never floats/stays on at boot
+  applyBuzzerOutput(false, true);
   digitalWrite(LED_OK_PIN, HIGH);
   digitalWrite(LED_ALERT_PIN, LOW);
   digitalWrite(STATUS_LED_PIN, LOW);
@@ -988,12 +1127,10 @@ void setup() {
   wsServer.begin();
   wsServer.onEvent(onWebSocketEvent);
 
-  // Run HTTPS cloud heartbeat & remote SOS command stream on Core 0
   xTaskCreatePinnedToCore(cloudWorkerTask, "cloud_worker", 8192, nullptr, 1, nullptr, 0);
 
   broadcastLocalState("boot");
   lastTelemetryMs = millis();
-  netState.lastInternetCheckMs = millis();
 }
 
 void loop() {
@@ -1003,6 +1140,8 @@ void loop() {
   httpServer.handleClient();
   wsServer.loop();
   pollSerialCommands();
+  updateAsyncWifiScanCache();
+  processPendingWifiConnect();
 
   readGPS();
   readPulse();
@@ -1010,7 +1149,6 @@ void loop() {
   evaluatePulseSafety();
   updateBuzzerPattern();
 
-  // Execute any remote SOS command received from GitHub Pages on Core 0
   if (pendingRemoteCmd == CMD_SOS_START) {
     pendingRemoteCmd = CMD_NONE;
     triggerSos("Remote SOS from GitHub Page");
@@ -1019,22 +1157,16 @@ void loop() {
     stopSos();
   }
 
-  // Retry MacroDroid phone SMS if pending
-  if (sos.active && !sos.pendingMacroDroidMsg.isEmpty() && (millis() - sos.lastMacroDroidTryMs > 30000)) {
+  if (sos.active && !sos.pendingMacroDroidMsg.isEmpty() &&
+      (sos.lastMacroDroidTryMs == 0 || (millis() - sos.lastMacroDroidTryMs > 30000))) {
+    sos.lastMacroDroidTryMs = millis();
     if (sendMacroDroidSms(sos.pendingMacroDroidMsg)) {
       sos.pendingMacroDroidMsg = "";
     }
-    sos.lastMacroDroidTryMs = millis();
   }
 
-  const unsigned long now = millis();
-  if (now - netState.lastInternetCheckMs >= INTERNET_CHECK_MS) {
-    netState.lastInternetCheckMs = now;
-    runInternetCheck();
-  }
-
-  if (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
-    lastTelemetryMs = now;
+  if (millis() - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
+    lastTelemetryMs = millis();
     broadcastLocalState("heartbeat");
   }
 

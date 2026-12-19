@@ -156,6 +156,7 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
         <div class="stat"><dt>Internet</dt><dd id="st-inet">&mdash;</dd></div>
         <div class="stat"><dt>GitHub Page Sync</dt><dd id="st-cloud">&mdash;</dd></div>
         <div class="stat"><dt>SOS Alarm</dt><dd id="st-sos">Idle</dd></div>
+        <div class="stat"><dt>Buzzer Mode</dt><dd id="st-buzz">Active-High</dd></div>
         <div class="stat"><dt>Pulse Sensor</dt><dd id="st-bpm">&mdash;</dd></div>
         <div class="stat"><dt>GPS Coordinates</dt><dd id="st-gps">&mdash;</dd></div>
         <div class="stat"><dt>GPS Last Seen</dt><dd id="st-gps-seen">&mdash;</dd></div>
@@ -163,6 +164,7 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       <div class="btn-row" style="margin-top:0.9rem;">
         <button id="refresh-btn" type="button">Refresh</button>
         <button id="inet-btn" type="button">Test Internet</button>
+        <button id="buzz-pol-btn" type="button">Flip Buzzer Polarity</button>
         <button id="ap-off-btn" type="button" hidden>Switch to STA-Only</button>
         <button id="forget-btn" type="button">Forget Saved Wi-Fi</button>
       </div>
@@ -207,6 +209,8 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 
   <script>
     const $ = (id) => document.getElementById(id);
+    let busyConnecting = false;
+    let scanTimer = null;
 
     function renderStatus(d) {
       const w = d.wifi || {};
@@ -216,13 +220,13 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 
       const wb = $('wifi-badge');
       wb.className = 'badge ' + (w.staConnected ? 'ok' : 'warn');
-      wb.textContent = w.staConnected ? `Wi-Fi: ${w.staSsid}` : 'Wi-Fi: Setup Portal';
+      wb.textContent = w.staConnected ? `Wi-Fi: ${w.staSsid}` : (w.staConnecting ? 'Wi-Fi: Connecting...' : 'Wi-Fi: Setup Portal');
 
       const nb = $('net-badge');
       nb.className = 'badge ' + (inet.online ? 'ok' : 'warn');
       nb.textContent = inet.online ? `Internet: Online (${inet.latencyMs} ms)` : 'Internet: Offline';
 
-      $('st-ssid').textContent = w.staConnected ? `${w.staSsid} (${w.rssi} dBm)` : 'Not connected';
+      $('st-ssid').textContent = w.staConnected ? `${w.staSsid} (${w.rssi} dBm)` : (w.staConnecting ? 'Connecting...' : 'Not connected');
       $('st-ip').textContent = w.staConnected ? w.staIp : (w.apIp || '192.168.4.1');
       $('st-inet').textContent = inet.online ? `Online (${inet.latencyMs} ms)` : 'Offline';
       $('st-cloud').textContent = inet.cloudSynced ? `Synced (HTTP ${inet.cloudHttpCode})` : 'Not synced';
@@ -232,43 +236,64 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       $('sos-btn').hidden = sosOn;
       $('stop-sos-btn').hidden = !sosOn;
 
+      $('st-buzz').textContent = d.buzzerActiveHigh === false ? 'Active-Low (LOW=ON)' : 'Active-High (HIGH=ON)';
       $('st-bpm').textContent = p.bpm > 0 ? `${p.bpm} BPM (Base ${p.baseline || 0})` : 'No finger / 0 BPM';
       $('st-gps').textContent = g.hasFix ? `${Number(g.lat).toFixed(6)}, ${Number(g.lng).toFixed(6)}` : 'No fix yet';
       $('st-gps-seen').textContent = g.hasFix ? (g.live ? 'Live now' : (g.lastFixIso || 'Saved fix')) : '—';
       $('ap-off-btn').hidden = !(w.staConnected && w.apActive);
+
+      if (busyConnecting && w.staConnected) {
+        busyConnecting = false;
+        $('save-btn').disabled = false;
+        $('form-msg').className = 'msg';
+        $('form-msg').textContent = `Connected! IP: ${w.staIp}`;
+      }
     }
 
     async function loadStatus() {
-      const res = await fetch('/api/status');
-      if (res.ok) renderStatus(await res.json());
+      try {
+        const res = await fetch('/api/status', { cache: 'no-store' });
+        if (res.ok) renderStatus(await res.json());
+      } catch {}
     }
 
-    async function scanWifi() {
+    function renderNetworks(listData) {
+      const list = $('net-list');
+      list.replaceChildren();
+      (listData || []).forEach((n) => {
+        const li = document.createElement('li');
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'net-btn';
+        const left = document.createElement('span');
+        left.textContent = `${n.ssid} ${n.open ? '(Open)' : '(Secured)'}`;
+        const right = document.createElement('span');
+        right.textContent = `${n.rssi} dBm`;
+        b.append(left, right);
+        b.addEventListener('click', () => {
+          $('ssid').value = n.ssid;
+          $('pass').focus();
+        });
+        li.appendChild(b);
+        list.appendChild(li);
+      });
+    }
+
+    async function scanWifi(refresh = false) {
       const btn = $('scan-btn');
       btn.disabled = true;
       btn.textContent = 'Scanning...';
       try {
-        const res = await fetch('/api/scan');
+        const res = await fetch(refresh ? '/api/scan?refresh=1' : '/api/scan', { cache: 'no-store' });
+        if (!res.ok) return;
         const data = await res.json();
-        const list = $('net-list');
-        list.replaceChildren();
-        (data.networks || []).forEach((n) => {
-          const li = document.createElement('li');
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.className = 'net-btn';
-          const left = document.createElement('span');
-          left.textContent = `${n.ssid} ${n.open ? '(Open)' : '(Secured)'}`;
-          const right = document.createElement('span');
-          right.textContent = `${n.rssi} dBm`;
-          b.append(left, right);
-          b.addEventListener('click', () => {
-            $('ssid').value = n.ssid;
-            $('pass').focus();
-          });
-          li.appendChild(b);
-          list.appendChild(li);
-        });
+        renderNetworks(data.networks || []);
+        if (data.scanning) {
+          clearTimeout(scanTimer);
+          scanTimer = setTimeout(() => scanWifi(false), 900);
+          return;
+        }
+      } catch {
       } finally {
         btn.disabled = false;
         btn.textContent = 'Scan Wi-Fi';
@@ -292,6 +317,7 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
         msg.textContent = 'Please select or enter a Wi-Fi SSID.';
         return;
       }
+      busyConnecting = true;
       $('save-btn').disabled = true;
       msg.className = 'msg';
       msg.textContent = `Connecting ESP32 to "${ssid}"...`;
@@ -303,14 +329,18 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
         });
         const data = await res.json();
         renderStatus(data);
-        msg.textContent = data.wifi && data.wifi.staConnected
-          ? `Connected! IP: ${data.wifi.staIp}`
-          : 'Could not connect. Check password.';
+        setTimeout(() => {
+          if (busyConnecting) {
+            busyConnecting = false;
+            $('save-btn').disabled = false;
+            loadStatus();
+          }
+        }, 11000);
       } catch (err) {
+        busyConnecting = false;
+        $('save-btn').disabled = false;
         msg.className = 'msg err';
         msg.textContent = `Error: ${err.message}`;
-      } finally {
-        $('save-btn').disabled = false;
       }
     });
 
@@ -331,7 +361,11 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       if (res.ok) renderStatus(await res.json());
     });
 
-    $('scan-btn').addEventListener('click', scanWifi);
+    $('buzz-pol-btn').addEventListener('click', async () => {
+      const res = await fetch('/api/buzzer/polarity', { method: 'POST' });
+      if (res.ok) renderStatus(await res.json());
+    });
+    $('scan-btn').addEventListener('click', () => scanWifi(true));
     $('refresh-btn').addEventListener('click', loadStatus);
     $('inet-btn').addEventListener('click', async () => {
       const res = await fetch('/api/internet');
@@ -347,7 +381,7 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     });
 
     loadStatus();
-    scanWifi();
+    setTimeout(() => scanWifi(false), 350);
     setInterval(loadStatus, 2500);
   </script>
 </body>
