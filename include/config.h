@@ -60,8 +60,9 @@ constexpr const char* CLOUD_CMD_HOST      = "ntfy.sh";
 constexpr const char* CLOUD_CMD_TOPIC     = "women_safty_manasa_esp32_cmd";
 
 // Timings (milliseconds)
-constexpr unsigned long WIFI_CONNECT_TIMEOUT_MS = 10000;
-constexpr unsigned long INTERNET_CHECK_MS       = 15000;
+constexpr unsigned long WIFI_CONNECT_TIMEOUT_MS   = 10000;
+constexpr unsigned long WIFI_RECONNECT_INTERVAL_MS = 15000;
+constexpr unsigned long INTERNET_CHECK_MS         = 15000;
 constexpr unsigned long CLOUD_HEARTBEAT_MS      = 8000;
 constexpr unsigned long TELEMETRY_INTERVAL_MS   = 2500;
 constexpr unsigned long PORTAL_HOLD_MS          = 2000;

@@ -164,6 +164,7 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       <div class="btn-row" style="margin-top:0.9rem;">
         <button id="refresh-btn" type="button">Refresh</button>
         <button id="inet-btn" type="button">Test Internet</button>
+        <button id="reconnect-btn" type="button" hidden>Reconnect Saved Wi-Fi</button>
         <button id="buzz-pol-btn" type="button">Flip Buzzer Polarity</button>
         <button id="ap-off-btn" type="button" hidden>Switch to STA-Only</button>
         <button id="forget-btn" type="button">Forget Saved Wi-Fi</button>
@@ -241,6 +242,10 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       $('st-gps').textContent = g.hasFix ? `${Number(g.lat).toFixed(6)}, ${Number(g.lng).toFixed(6)}` : 'No fix yet';
       $('st-gps-seen').textContent = g.hasFix ? (g.live ? 'Live now' : (g.lastFixIso || 'Saved fix')) : '—';
       $('ap-off-btn').hidden = !(w.staConnected && w.apActive);
+      $('reconnect-btn').hidden = !(w.hasSavedWifi && !w.staConnected);
+      if (w.savedSsid) {
+        $('reconnect-btn').textContent = `Reconnect (${w.savedSsid})`;
+      }
 
       if (busyConnecting && w.staConnected) {
         busyConnecting = false;
@@ -363,6 +368,10 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 
     $('buzz-pol-btn').addEventListener('click', async () => {
       const res = await fetch('/api/buzzer/polarity', { method: 'POST' });
+      if (res.ok) renderStatus(await res.json());
+    });
+    $('reconnect-btn').addEventListener('click', async () => {
+      const res = await fetch('/api/wifi/reconnect', { method: 'POST' });
       if (res.ok) renderStatus(await res.json());
     });
     $('scan-btn').addEventListener('click', () => scanWifi(true));

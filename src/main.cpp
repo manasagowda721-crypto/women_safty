@@ -28,15 +28,19 @@ portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
 struct NetState {
   bool apActive = false;
   bool staConnecting = false;
+  bool wasStaConnected = false;
   bool internetOnline = false;
   unsigned long internetLatencyMs = 0;
   bool cloudSynced = false;
   int cloudHttpCode = 0;
   bool ntpConfigured = false;
+  String savedSsid = "";
+  String savedPass = "";
   String pendingSsid = "";
   String pendingPass = "";
   bool pendingConnectRequest = false;
   unsigned long connectStartedMs = 0;
+  unsigned long lastReconnectAttemptMs = 0;
 } netState;
 
 struct PulseState {
@@ -426,6 +430,8 @@ String buildStateJson(const char* eventName = "net_state") {
   wifi["apIp"] = apActiveSnap ? WiFi.softAPIP().toString() : "";
   wifi["staConnected"] = (WiFi.status() == WL_CONNECTED);
   wifi["staConnecting"] = staConnSnap;
+  wifi["hasSavedWifi"] = !netState.savedSsid.isEmpty();
+  wifi["savedSsid"] = netState.savedSsid;
   wifi["staSsid"] = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : "";
   wifi["staIp"] = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "";
   wifi["rssi"] = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
@@ -775,7 +781,9 @@ void processPendingWifiConnect() {
     netState.pendingConnectRequest = false;
     netState.staConnecting = true;
     netState.connectStartedMs = millis();
+    netState.lastReconnectAttemptMs = millis();
     WiFi.setSleep(false);
+    WiFi.setAutoReconnect(true);
     WiFi.begin(netState.pendingSsid.c_str(), netState.pendingPass.c_str());
     return;
   }
@@ -784,6 +792,7 @@ void processPendingWifiConnect() {
 
   if (WiFi.status() == WL_CONNECTED) {
     netState.staConnecting = false;
+    netState.wasStaConnected = true;
     digitalWrite(STATUS_LED_PIN, HIGH);
     MDNS.begin(MDNS_HOSTNAME);
     cloudSyncRequested = true;
@@ -798,21 +807,58 @@ void processPendingWifiConnect() {
   }
 }
 
+/**
+ * Automatically reconnects to saved Wi-Fi whenever a drop/router reboot occurs.
+ */
+void maintainWifiConnection() {
+  const bool isConnected = (WiFi.status() == WL_CONNECTED);
+  if (isConnected) {
+    if (!netState.wasStaConnected) {
+      netState.wasStaConnected = true;
+      netState.staConnecting = false;
+      digitalWrite(STATUS_LED_PIN, HIGH);
+      MDNS.begin(MDNS_HOSTNAME);
+      cloudSyncRequested = true;
+      broadcastLocalState("wifi_reconnected");
+    }
+    return;
+  }
+
+  if (netState.wasStaConnected) {
+    netState.wasStaConnected = false;
+    digitalWrite(STATUS_LED_PIN, LOW);
+    broadcastLocalState("wifi_lost");
+  }
+
+  if (!netState.staConnecting && !netState.pendingConnectRequest && !netState.savedSsid.isEmpty()) {
+    const unsigned long now = millis();
+    if (now - netState.lastReconnectAttemptMs >= WIFI_RECONNECT_INTERVAL_MS) {
+      netState.lastReconnectAttemptMs = now;
+      startStationConnectNonBlocking(netState.savedSsid, netState.savedPass);
+    }
+  }
+}
+
 void initWifiOnBoot() {
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+
   prefs.begin("wifi", true);
-  String savedSsid = prefs.getString("ssid", "");
-  String savedPass = prefs.getString("pass", "");
+  netState.savedSsid = prefs.getString("ssid", "");
+  netState.savedPass = prefs.getString("pass", "");
   prefs.end();
 
-  if (!savedSsid.isEmpty()) {
+  if (!netState.savedSsid.isEmpty()) {
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
-    WiFi.begin(savedSsid.c_str(), savedPass.c_str());
+    WiFi.begin(netState.savedSsid.c_str(), netState.savedPass.c_str());
+    netState.lastReconnectAttemptMs = millis();
     const unsigned long startAttempt = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < WIFI_CONNECT_TIMEOUT_MS) {
       delay(100);
     }
     if (WiFi.status() == WL_CONNECTED) {
+      netState.wasStaConnected = true;
       digitalWrite(STATUS_LED_PIN, HIGH);
       MDNS.begin(MDNS_HOSTNAME);
       netState.apActive = false;
@@ -863,6 +909,9 @@ bool handleCommandJson(const String& rawJson, String& errorOut) {
     prefs.begin("wifi", false);
     prefs.clear();
     prefs.end();
+    netState.savedSsid = "";
+    netState.savedPass = "";
+    netState.wasStaConnected = false;
     WiFi.disconnect(true, true);
     portENTER_CRITICAL(&stateMux);
     netState.internetOnline = false;
@@ -872,6 +921,14 @@ bool handleCommandJson(const String& rawJson, String& errorOut) {
     digitalWrite(STATUS_LED_PIN, LOW);
     startCaptivePortalAp();
     broadcastLocalState("wifi_forgotten");
+    return true;
+  }
+  if (cmd == "reconnect_wifi") {
+    if (netState.savedSsid.isEmpty()) {
+      errorOut = "No saved Wi-Fi credentials";
+      return false;
+    }
+    startStationConnectNonBlocking(netState.savedSsid, netState.savedPass);
     return true;
   }
   if (cmd == "set_wifi" || doc["ssid"].is<const char*>()) {
@@ -885,6 +942,8 @@ bool handleCommandJson(const String& rawJson, String& errorOut) {
     prefs.putString("ssid", ssid);
     prefs.putString("pass", pass);
     prefs.end();
+    netState.savedSsid = ssid;
+    netState.savedPass = pass;
     startStationConnectNonBlocking(ssid, pass);
     return true;
   }
@@ -1003,6 +1062,17 @@ void setupHttpServer() {
     if (handleCommandJson(rewritten, err)) {
       // Respond FIRST while AP radio is undisturbed, then loop() initiates STA connect
       httpServer.send(200, "application/json", buildStateJson("wifi_connecting"));
+    } else {
+      httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"" + err + "\"}");
+    }
+  });
+
+  httpServer.on("/api/wifi/reconnect", HTTP_OPTIONS, []() { sendCorsHeaders(); httpServer.send(204); });
+  httpServer.on("/api/wifi/reconnect", HTTP_POST, []() {
+    sendCorsHeaders();
+    String err;
+    if (handleCommandJson("{\"cmd\":\"reconnect_wifi\"}", err)) {
+      httpServer.send(200, "application/json", buildStateJson("wifi_reconnecting"));
     } else {
       httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"" + err + "\"}");
     }
@@ -1181,6 +1251,7 @@ void loop() {
   pollSerialCommands();
   updateAsyncWifiScanCache();
   processPendingWifiConnect();
+  maintainWifiConnection();
 
   readGPS();
   readPulse();
