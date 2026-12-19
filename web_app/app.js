@@ -253,7 +253,11 @@ async function pollRecentHeartbeats() {
 async function sendSosCommand(active) {
   state.pendingSosOverride = active;
   renderAll();
-  announce(active ? 'Sending SOS start command to ESP32.' : 'Sending SOS stop command to ESP32.');
+  els.sosFeedback.hidden = false;
+  els.sosFeedback.textContent = active
+    ? 'Sending SOS start command to ESP32...'
+    : 'Sending SOS stop command to ESP32...';
+  announce(els.sosFeedback.textContent);
 
   try {
     const body = active
@@ -273,10 +277,12 @@ async function sendSosCommand(active) {
         state.pendingSosOverride = null;
         renderAll();
       }
-    }, 6000);
-  } catch {
+    }, 8000);
+  } catch (err) {
     state.pendingSosOverride = null;
     renderAll();
+    els.sosFeedback.hidden = false;
+    els.sosFeedback.textContent = `Could not deliver SOS command (${err.message}). Check internet and retry.`;
   }
 }
 

@@ -590,15 +590,14 @@ String buildCloudTelemetryPayload(bool onlineFlag) {
   return body;
 }
 
-bool postCloudHeartbeat(bool onlineFlag = true) {
+bool postCloudHeartbeat(WiFiClientSecure& sharedClient, bool onlineFlag = true) {
   if (WiFi.status() != WL_CONNECTED) return false;
 
-  WiFiClientSecure secureClient;
-  secureClient.setInsecure();
   HTTPClient https;
+  https.setReuse(true);
   https.setTimeout(4000);
 
-  if (!https.begin(secureClient, CLOUD_HEARTBEAT_URL)) {
+  if (!https.begin(sharedClient, CLOUD_HEARTBEAT_URL)) {
     portENTER_CRITICAL(&stateMux);
     netState.cloudHttpCode = -1;
     netState.cloudSynced = false;
@@ -617,21 +616,90 @@ bool postCloudHeartbeat(bool onlineFlag = true) {
   return (code >= 200 && code < 300);
 }
 
+void pollCloudCommands(WiFiClientSecure& sharedClient,
+                       String& lastProcessedCmdId,
+                       bool& baselineCaptured,
+                       uint64_t cmdStartEpoch) {
+  HTTPClient https;
+  https.setReuse(true);
+  https.setTimeout(3500);
+
+  String url = String("https://") + CLOUD_CMD_HOST + "/" + CLOUD_CMD_TOPIC + "/json?poll=1&since=";
+  if (!baselineCaptured) {
+    url += "30s";
+  } else if (!lastProcessedCmdId.isEmpty()) {
+    url += lastProcessedCmdId;
+  } else {
+    url += "15s";
+  }
+
+  if (!https.begin(sharedClient, url)) return;
+  const int code = https.GET();
+  if (code == HTTP_CODE_OK) {
+    String body = https.getString();
+    int start = 0;
+    while (start < static_cast<int>(body.length())) {
+      int nl = body.indexOf('\n', start);
+      if (nl < 0) nl = body.length();
+      String line = body.substring(start, nl);
+      line.trim();
+      start = nl + 1;
+
+      if (!line.startsWith("{")) continue;
+      JsonDocument env;
+      if (deserializeJson(env, line)) continue;
+
+      const char* evt = env["event"] | "";
+      const char* msgId = env["id"] | "";
+      if (strcmp(evt, "message") != 0 || strlen(msgId) == 0) continue;
+
+      if (!baselineCaptured) {
+        lastProcessedCmdId = msgId;
+        continue;
+      }
+      if (lastProcessedCmdId == msgId) continue;
+
+      const uint64_t msgEpoch = env["time"] | 0ULL;
+      if (cmdStartEpoch > 0 && msgEpoch > 0 && msgEpoch + 2 < cmdStartEpoch) {
+        lastProcessedCmdId = msgId;
+        continue;
+      }
+
+      lastProcessedCmdId = msgId;
+      String inner = env["message"] | "";
+      JsonDocument cmdDoc;
+      if (!deserializeJson(cmdDoc, inner)) {
+        String cmd = cmdDoc["cmd"] | "";
+        if (cmd == "sos_start") {
+          pendingRemoteCmd = CMD_SOS_START;
+        } else if (cmd == "sos_stop") {
+          pendingRemoteCmd = CMD_SOS_STOP;
+        }
+      }
+    }
+    baselineCaptured = true;
+  }
+  https.end();
+}
+
 /**
- * Core 0 FreeRTOS Task: checks Internet reachability, streams ONLY future remote SOS
- * commands (omitting `since=` on connect to avoid stale replay), and sends heartbeats.
+ * Core 0 FreeRTOS Task: uses a single reused WiFiClientSecure + HTTPClient
+ * (proper Transfer-Encoding: chunked handling, minimal TLS RAM) to check Internet,
+ * poll GitHub Page SOS commands every ~1.2s, and push live heartbeats.
  */
 void cloudWorkerTask(void* /*param*/) {
-  WiFiClientSecure cmdStream;
-  cmdStream.setInsecure();
+  WiFiClientSecure sharedClient;
+  sharedClient.setInsecure();
   String lastProcessedCmdId = "";
-  String lineBuf = "";
+  bool baselineCaptured = false;
+  uint64_t cmdStartEpoch = 0;
   unsigned long lastInetCheckMs = 0;
+  unsigned long lastCmdPollMs = 0;
   unsigned long lastBeatMs = 0;
 
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
-      if (cmdStream.connected()) cmdStream.stop();
+      sharedClient.stop();
       portENTER_CRITICAL(&stateMux);
       netState.internetOnline = false;
       netState.internetLatencyMs = 0;
@@ -645,67 +713,30 @@ void cloudWorkerTask(void* /*param*/) {
     if (lastInetCheckMs == 0 || cloudSyncRequested || (now - lastInetCheckMs >= INTERNET_CHECK_MS)) {
       lastInetCheckMs = now;
       runInternetCheckOnWorker();
+      if (netState.internetOnline && cmdStartEpoch == 0) {
+        time_t t = time(nullptr);
+        if (t >= 1700000000) cmdStartEpoch = static_cast<uint64_t>(t);
+      }
     }
 
     if (!netState.internetOnline) {
-      if (cmdStream.connected()) cmdStream.stop();
+      sharedClient.stop();
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
 
-    // Stream ONLY new commands arriving after connection opens (no historical replay on boot)
-    if (!cmdStream.connected()) {
-      if (cmdStream.connect(CLOUD_CMD_HOST, 443)) {
-        const String query = lastProcessedCmdId.isEmpty() ? "" : ("?since=" + lastProcessedCmdId);
-        cmdStream.printf("GET /%s/json%s HTTP/1.1\r\nHost: %s\r\nAccept: application/x-ndjson\r\nConnection: keep-alive\r\n\r\n",
-                         CLOUD_CMD_TOPIC, query.c_str(), CLOUD_CMD_HOST);
-        lineBuf = "";
-      } else {
-        vTaskDelay(pdMS_TO_TICKS(1500));
-      }
+    if (now - lastCmdPollMs >= 1200) {
+      lastCmdPollMs = now;
+      pollCloudCommands(sharedClient, lastProcessedCmdId, baselineCaptured, cmdStartEpoch);
     }
 
-    while (cmdStream.connected() && cmdStream.available()) {
-      char c = static_cast<char>(cmdStream.read());
-      if (c == '\r') continue;
-      if (c == '\n') {
-        lineBuf.trim();
-        if (lineBuf.startsWith("{")) {
-          JsonDocument env;
-          if (!deserializeJson(env, lineBuf)) {
-            const char* evt = env["event"] | "";
-            const char* msgId = env["id"] | "";
-            if (strcmp(evt, "message") == 0 && strlen(msgId) > 0 && lastProcessedCmdId != msgId) {
-              lastProcessedCmdId = msgId;
-              String inner = env["message"] | "";
-              JsonDocument cmdDoc;
-              if (!deserializeJson(cmdDoc, inner)) {
-                String cmd = cmdDoc["cmd"] | "";
-                if (cmd == "sos_start") {
-                  pendingRemoteCmd = CMD_SOS_START;
-                } else if (cmd == "sos_stop") {
-                  pendingRemoteCmd = CMD_SOS_STOP;
-                }
-              }
-            }
-          }
-        }
-        lineBuf = "";
-      } else if (lineBuf.length() < 1024) {
-        lineBuf += c;
-      }
-    }
-
-    if (cloudSyncRequested || (millis() - lastBeatMs >= CLOUD_HEARTBEAT_MS)) {
+    if (cloudSyncRequested || lastBeatMs == 0 || (now - lastBeatMs >= CLOUD_HEARTBEAT_MS)) {
       cloudSyncRequested = false;
-      lastBeatMs = millis();
-      if (ESP.getFreeHeap() < 90000 && cmdStream.connected()) {
-        cmdStream.stop();
-      }
-      postCloudHeartbeat(true);
+      lastBeatMs = now;
+      postCloudHeartbeat(sharedClient, true);
     }
 
-    vTaskDelay(pdMS_TO_TICKS(80));
+    vTaskDelay(pdMS_TO_TICKS(100));
   }
 }
 
