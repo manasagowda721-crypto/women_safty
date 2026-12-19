@@ -1,14 +1,14 @@
 #pragma once
 #include <pgmspace.h>
 
-// Self-contained Captive Portal & Dashboard Webpage served directly by ESP32
+// Self-contained Captive Portal & Local Device Console served directly by ESP32 (192.168.4.1)
 const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>ESP32-WROOM Wi-Fi &amp; Internet Setup</title>
+  <title>ESP32-WROOM Local Setup &amp; Sensors</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -25,6 +25,8 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       --warn-bg: #fef3c7;
       --warn-fg: #78350f;
       --err: #b91c1c;
+      --sos-bg: #dc2626;
+      --sos-fg: #ffffff;
     }
     @media (prefers-color-scheme: dark) {
       :root {
@@ -41,6 +43,8 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
         --warn-bg: #451a03;
         --warn-fg: #fde68a;
         --err: #fca5a5;
+        --sos-bg: #ef4444;
+        --sos-fg: #180404;
       }
     }
     * { box-sizing: border-box; }
@@ -51,7 +55,7 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       color: var(--text);
       line-height: 1.5;
     }
-    .wrap { width: min(920px, 100% - 1.5rem); margin-inline: auto; }
+    .wrap { width: min(940px, 100% - 1.5rem); margin-inline: auto; }
     header {
       background: var(--card);
       border-bottom: 1px solid var(--border);
@@ -102,10 +106,11 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       background: var(--subtle); color: var(--text);
     }
     button.primary { background: var(--brand); border-color: var(--brand); color: var(--brand-fg); }
+    button.sos { background: var(--sos-bg); border-color: var(--sos-bg); color: var(--sos-fg); }
     button:disabled { opacity: 0.6; cursor: not-allowed; }
     .net-list {
       list-style: none; margin: 0.65rem 0 0; padding: 0; display: flex; flex-direction: column; gap: 0.45rem;
-      max-height: 290px; overflow-y: auto;
+      max-height: 260px; overflow-y: auto;
     }
     .net-btn {
       width: 100%; display: flex; justify-content: space-between; align-items: center; text-align: left;
@@ -126,8 +131,8 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
   <header>
     <div class="wrap header-row">
       <div>
-        <p class="eyebrow">ESP32-WROOM-32 &middot; Direct Wi-Fi &amp; Internet Portal</p>
-        <h1>ESP32 Wi-Fi Manager &amp; Status</h1>
+        <p class="eyebrow">ESP32-WROOM-32 &middot; Local Device Wi-Fi &amp; Sensor Portal</p>
+        <h1>ESP32 Local Wi-Fi Setup</h1>
       </div>
       <div class="badges">
         <span id="wifi-badge" class="badge warn">Wi-Fi: Checking...</span>
@@ -138,22 +143,27 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 
   <main class="wrap">
     <section class="card wide" aria-labelledby="status-h">
-      <h2 id="status-h">Live Connection &amp; Internet Performance</h2>
+      <div class="header-row" style="margin-bottom:0.75rem;">
+        <h2 id="status-h" style="margin:0;">Local Status, Pulse, GPS &amp; SOS</h2>
+        <div class="btn-row" style="margin:0;">
+          <button id="sos-btn" type="button" class="sos">Trigger SOS</button>
+          <button id="stop-sos-btn" type="button" hidden>Stop SOS (Playing)</button>
+        </div>
+      </div>
       <dl class="stats">
         <div class="stat"><dt>Connected Wi-Fi</dt><dd id="st-ssid">&mdash;</dd></div>
         <div class="stat"><dt>Station IP</dt><dd id="st-ip">&mdash;</dd></div>
-        <div class="stat"><dt>Signal (RSSI)</dt><dd id="st-rssi">&mdash;</dd></div>
-        <div class="stat"><dt>Internet Check</dt><dd id="st-inet">&mdash;</dd></div>
-        <div class="stat"><dt>Latency</dt><dd id="st-lat">&mdash;</dd></div>
-        <div class="stat"><dt>Setup AP</dt><dd id="st-ap">&mdash;</dd></div>
+        <div class="stat"><dt>Internet</dt><dd id="st-inet">&mdash;</dd></div>
         <div class="stat"><dt>GitHub Page Sync</dt><dd id="st-cloud">&mdash;</dd></div>
-        <div class="stat"><dt>Free Heap</dt><dd id="st-heap">&mdash;</dd></div>
-        <div class="stat"><dt>Uptime</dt><dd id="st-up">&mdash;</dd></div>
+        <div class="stat"><dt>SOS Alarm</dt><dd id="st-sos">Idle</dd></div>
+        <div class="stat"><dt>Pulse Sensor</dt><dd id="st-bpm">&mdash;</dd></div>
+        <div class="stat"><dt>GPS Coordinates</dt><dd id="st-gps">&mdash;</dd></div>
+        <div class="stat"><dt>GPS Last Seen</dt><dd id="st-gps-seen">&mdash;</dd></div>
       </dl>
       <div class="btn-row" style="margin-top:0.9rem;">
-        <button id="refresh-btn" type="button">Refresh Status</button>
-        <button id="inet-btn" type="button">Test Internet Speed/Ping</button>
-        <button id="ap-off-btn" type="button" hidden>Switch to STA-Only (Max Performance)</button>
+        <button id="refresh-btn" type="button">Refresh</button>
+        <button id="inet-btn" type="button">Test Internet</button>
+        <button id="ap-off-btn" type="button" hidden>Switch to STA-Only</button>
         <button id="forget-btn" type="button">Forget Saved Wi-Fi</button>
       </div>
     </section>
@@ -163,7 +173,7 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
         <h2 id="scan-h">1. Select Wi-Fi Network</h2>
         <button id="scan-btn" type="button" class="primary">Scan Wi-Fi</button>
       </div>
-      <p class="muted">Tap any network below to fill in the SSID automatically.</p>
+      <p class="muted">Tap any network below to fill in its SSID.</p>
       <ul id="net-list" class="net-list" aria-live="polite"></ul>
     </section>
 
@@ -190,7 +200,7 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 
   <footer>
     <div class="wrap footer-row">
-      <span>Women Safety Project &middot; ESP32-WROOM Wi-Fi Portal</span>
+      <span>Women Safety Project &middot; ESP32-WROOM Local Portal</span>
       <span class="credits">Developed by <strong>Shruthi</strong>, <strong>Tejaswini</strong>, <strong>Manasa</strong>, and <strong>Varshini</strong></span>
     </div>
   </footer>
@@ -198,16 +208,11 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
   <script>
     const $ = (id) => document.getElementById(id);
 
-    function fmtUptime(ms) {
-      const s = Math.floor((ms || 0) / 1000);
-      const m = Math.floor(s / 60);
-      return m > 0 ? `${m}m ${s % 60}s` : `${s}s`;
-    }
-
     function renderStatus(d) {
       const w = d.wifi || {};
       const inet = d.internet || {};
-      const sys = d.system || {};
+      const p = d.pulse || {};
+      const g = d.gps || {};
 
       const wb = $('wifi-badge');
       wb.className = 'badge ' + (w.staConnected ? 'ok' : 'warn');
@@ -217,15 +222,19 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       nb.className = 'badge ' + (inet.online ? 'ok' : 'warn');
       nb.textContent = inet.online ? `Internet: Online (${inet.latencyMs} ms)` : 'Internet: Offline';
 
-      $('st-ssid').textContent = w.staConnected ? w.staSsid : 'Not connected';
-      $('st-ip').textContent = w.staConnected ? `${w.staIp} (${w.mdns})` : '—';
-      $('st-rssi').textContent = w.staConnected ? `${w.rssi} dBm` : '—';
-      $('st-inet').textContent = inet.online ? 'Online' : 'Offline';
-      $('st-lat').textContent = inet.online ? `${inet.latencyMs} ms` : '—';
-      $('st-ap').textContent = w.apActive ? `${w.apSsid} (${w.apIp})` : 'Disabled (STA-only)';
-      $('st-cloud').textContent = inet.cloudSynced ? `Online (HTTP ${inet.cloudHttpCode})` : 'Not synced';
-      $('st-heap').textContent = sys.freeHeap ? `${Math.round(sys.freeHeap / 1024)} KB` : '—';
-      $('st-up').textContent = fmtUptime(d.uptimeMs);
+      $('st-ssid').textContent = w.staConnected ? `${w.staSsid} (${w.rssi} dBm)` : 'Not connected';
+      $('st-ip').textContent = w.staConnected ? w.staIp : (w.apIp || '192.168.4.1');
+      $('st-inet').textContent = inet.online ? `Online (${inet.latencyMs} ms)` : 'Offline';
+      $('st-cloud').textContent = inet.cloudSynced ? `Synced (HTTP ${inet.cloudHttpCode})` : 'Not synced';
+
+      const sosOn = Boolean(d.sosActive);
+      $('st-sos').textContent = sosOn ? `PLAYING (${d.sosReason || 'SOS'})` : 'Idle (Safe)';
+      $('sos-btn').hidden = sosOn;
+      $('stop-sos-btn').hidden = !sosOn;
+
+      $('st-bpm').textContent = p.bpm > 0 ? `${p.bpm} BPM (Base ${p.baseline || 0})` : 'No finger / 0 BPM';
+      $('st-gps').textContent = g.hasFix ? `${Number(g.lat).toFixed(6)}, ${Number(g.lng).toFixed(6)}` : 'No fix yet';
+      $('st-gps-seen').textContent = g.hasFix ? (g.live ? 'Live now' : (g.lastFixIso || 'Saved fix')) : '—';
       $('ap-off-btn').hidden = !(w.staConnected && w.apActive);
     }
 
@@ -260,12 +269,6 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
           li.appendChild(b);
           list.appendChild(li);
         });
-        if (!data.networks || data.networks.length === 0) {
-          const li = document.createElement('li');
-          li.className = 'muted';
-          li.textContent = 'No networks found. Tap Scan Wi-Fi to retry.';
-          list.appendChild(li);
-        }
       } finally {
         btn.disabled = false;
         btn.textContent = 'Scan Wi-Fi';
@@ -287,7 +290,6 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       if (!ssid) {
         msg.className = 'msg err';
         msg.textContent = 'Please select or enter a Wi-Fi SSID.';
-        $('ssid').focus();
         return;
       }
       $('save-btn').disabled = true;
@@ -301,30 +303,39 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
         });
         const data = await res.json();
         renderStatus(data);
-        if (data.wifi && data.wifi.staConnected) {
-          msg.textContent = `Connected! IP: ${data.wifi.staIp} (${data.wifi.mdns})`;
-        } else {
-          msg.className = 'msg err';
-          msg.textContent = 'Could not connect. Check password and try again.';
-        }
+        msg.textContent = data.wifi && data.wifi.staConnected
+          ? `Connected! IP: ${data.wifi.staIp}`
+          : 'Could not connect. Check password.';
       } catch (err) {
         msg.className = 'msg err';
-        msg.textContent = `Connection error: ${err.message}`;
+        msg.textContent = `Error: ${err.message}`;
       } finally {
         $('save-btn').disabled = false;
       }
     });
 
+    $('sos-btn').addEventListener('click', async () => {
+      const res = await fetch('/api/sos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active: true, reason: 'Local Portal SOS' }),
+      });
+      if (res.ok) renderStatus(await res.json());
+    });
+    $('stop-sos-btn').addEventListener('click', async () => {
+      const res = await fetch('/api/sos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active: false }),
+      });
+      if (res.ok) renderStatus(await res.json());
+    });
+
     $('scan-btn').addEventListener('click', scanWifi);
     $('refresh-btn').addEventListener('click', loadStatus);
     $('inet-btn').addEventListener('click', async () => {
-      $('inet-btn').disabled = true;
-      try {
-        const res = await fetch('/api/internet');
-        if (res.ok) renderStatus(await res.json());
-      } finally {
-        $('inet-btn').disabled = false;
-      }
+      const res = await fetch('/api/internet');
+      if (res.ok) renderStatus(await res.json());
     });
     $('ap-off-btn').addEventListener('click', async () => {
       const res = await fetch('/api/ap/off', { method: 'POST' });
@@ -332,15 +343,12 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     });
     $('forget-btn').addEventListener('click', async () => {
       const res = await fetch('/api/wifi/forget', { method: 'POST' });
-      if (res.ok) {
-        renderStatus(await res.json());
-        $('form-msg').textContent = 'Saved Wi-Fi cleared. Captive Portal AP active.';
-      }
+      if (res.ok) renderStatus(await res.json());
     });
 
     loadStatus();
     scanWifi();
-    setInterval(loadStatus, 5000);
+    setInterval(loadStatus, 2500);
   </script>
 </body>
 </html>

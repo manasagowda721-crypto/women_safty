@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Women Safety Project | ESP32-WROOM Live Status &amp; Contributors</title>
+  <title>Women Safety Project | ESP32 Live Status, SOS, Pulse &amp; GPS</title>
   <link rel="stylesheet" href="./styles.css">
   <script type="module" src="./app.js"></script>
 </head>
@@ -14,13 +14,17 @@
   <header class="site-header">
     <div class="container header-inner">
       <div class="brand">
-        <p class="eyebrow">PlatformIO &middot; ESP32-WROOM-32 IoT Project</p>
+        <p class="eyebrow">PlatformIO &middot; ESP32-WROOM-32 IoT Safety Monitor</p>
         <h1>Women Safety System</h1>
       </div>
-      <div class="status-cluster" aria-label="ESP32 internet status">
+      <div class="status-cluster" aria-label="Live device and SOS status">
         <span id="online-badge" class="badge badge-offline" role="status" aria-live="polite">
           <span id="online-icon" class="badge-icon" aria-hidden="true">&#9675;</span>
           <span id="online-label">Offline</span>
+        </span>
+        <span id="sos-state-badge" class="badge badge-neutral" role="status" aria-live="polite">
+          <span id="sos-state-icon" class="badge-icon" aria-hidden="true">&#9632;</span>
+          <span id="sos-state-label">SOS: Idle</span>
         </span>
       </div>
     </div>
@@ -29,24 +33,38 @@
   <main id="main-content" class="container layout-grid" tabindex="-1">
     <div id="live-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
 
-    <!-- Top Live Online / Offline Status Banner -->
+    <!-- 1. Top ESP Device Status + SOS Control -->
     <section class="card card-wide" aria-labelledby="device-status-heading">
       <div class="card-header">
         <div>
-          <h2 id="device-status-heading">ESP32 Device Status</h2>
+          <h2 id="device-status-heading">ESP32 Device Status &amp; SOS Alert</h2>
           <p id="status-description" class="muted">
             Checking whether the ESP32-WROOM is connected to Wi-Fi with active Internet access&hellip;
           </p>
         </div>
-        <button id="refresh-status-btn" type="button" class="btn btn-secondary">
-          Refresh Status
-        </button>
+        <div class="toolbar">
+          <button id="sos-trigger-btn" type="button" class="btn btn-sos">
+            Trigger SOS
+          </button>
+          <button id="sos-stop-btn" type="button" class="btn btn-stop" hidden>
+            Stop SOS (Playing)
+          </button>
+          <button id="refresh-status-btn" type="button" class="btn btn-secondary">
+            Refresh Status
+          </button>
+        </div>
       </div>
+
+      <p id="sos-feedback" class="sos-banner" hidden role="alert"></p>
 
       <dl class="meta-strip">
         <div>
           <dt>Device State</dt>
           <dd id="meta-state">Offline</dd>
+        </div>
+        <div>
+          <dt>SOS Buzzer</dt>
+          <dd id="meta-sos">Idle</dd>
         </div>
         <div>
           <dt>Connected Wi-Fi</dt>
@@ -61,52 +79,122 @@
           <dd id="meta-latency">&mdash;</dd>
         </div>
         <div>
-          <dt>Device Uptime</dt>
-          <dd id="meta-uptime">&mdash;</dd>
-        </div>
-        <div>
           <dt>Last Heartbeat</dt>
           <dd id="meta-last-seen">Waiting&hellip;</dd>
         </div>
       </dl>
     </section>
 
-    <!-- Project Overview -->
+    <!-- 2. Pulse Sensor Reading (Directly below ESP Device Status) -->
+    <section class="card" aria-labelledby="pulse-heading">
+      <div class="card-header">
+        <div>
+          <h2 id="pulse-heading">Pulse Sensor Reading</h2>
+          <p class="muted">Analog pulse monitor on <code>GPIO 34</code></p>
+        </div>
+        <span id="pulse-badge" class="badge badge-neutral">
+          <span class="badge-icon" aria-hidden="true">&#9829;</span>
+          <span id="pulse-status-text">Waiting</span>
+        </span>
+      </div>
+
+      <div class="pulse-readout">
+        <span id="pulse-bpm-value" class="big-metric">--</span>
+        <span class="metric-unit">BPM</span>
+      </div>
+
+      <dl class="meta-strip">
+        <div>
+          <dt>Baseline Heart Rate</dt>
+          <dd id="pulse-baseline">&mdash;</dd>
+        </div>
+        <div>
+          <dt>Finger Detection</dt>
+          <dd id="pulse-finger">&mdash;</dd>
+        </div>
+        <div>
+          <dt>Alert Thresholds</dt>
+          <dd>&lt; 45 or &gt; 120 BPM</dd>
+        </div>
+      </dl>
+    </section>
+
+    <!-- 3. NEO-6M GPS Location + Saved Last Fix -->
+    <section class="card" aria-labelledby="gps-heading">
+      <div class="card-header">
+        <div>
+          <h2 id="gps-heading">NEO-6M GPS Location</h2>
+          <p class="muted">UART2 (<code>RX=GPIO 16</code>, <code>TX=GPIO 17</code>) &middot; Saved in ESP32 flash</p>
+        </div>
+        <span id="gps-badge" class="badge badge-neutral">
+          <span class="badge-icon" aria-hidden="true">&#9673;</span>
+          <span id="gps-fix-text">No Fix</span>
+        </span>
+      </div>
+
+      <dl class="meta-strip">
+        <div>
+          <dt>Latitude</dt>
+          <dd id="gps-lat">&mdash;</dd>
+        </div>
+        <div>
+          <dt>Longitude</dt>
+          <dd id="gps-lng">&mdash;</dd>
+        </div>
+        <div>
+          <dt>Satellites</dt>
+          <dd id="gps-sats">&mdash;</dd>
+        </div>
+        <div>
+          <dt>Last Seen (GPS Fix)</dt>
+          <dd id="gps-last-seen">&mdash;</dd>
+        </div>
+      </dl>
+
+      <div class="gps-actions">
+        <a id="gps-map-link" class="btn btn-secondary" href="#" target="_blank" rel="noopener noreferrer" hidden>
+          Open Location in Google Maps
+        </a>
+      </div>
+    </section>
+
+    <!-- 4. About the Project -->
     <section class="card" aria-labelledby="overview-heading">
       <h2 id="overview-heading">About the Project</h2>
       <p>
-        This project uses an <strong>ESP32 DevKit WROOM</strong> built with <strong>PlatformIO</strong> as the core hardware module for the Women Safety System, paired with this web portal hosted on GitHub Pages.
+        This Women Safety System is built on an <strong>ESP32 DevKit WROOM</strong> using <strong>PlatformIO</strong>, integrating real-time heart-rate anomaly detection, <strong>NEO-6M GPS</strong> tracking with persistent last-known fix memory, an active <strong>SOS buzzer</strong>, local phone SMS alerts via MacroDroid, and this GitHub Pages monitor.
       </p>
       <ul class="feature-list">
-        <li><strong>Local Device Setup (<code>192.168.4.1</code>):</strong> Connecting to the ESP32 Wi-Fi network <code>WomenSafety-ESP32</code> opens the device's built-in Captive Portal directly so any local Wi-Fi network and password can be selected and saved.</li>
-        <li><strong>Online / Offline Cloud Monitoring:</strong> Once connected to Wi-Fi with Internet access, the ESP32 publishes live heartbeats so this GitHub Page shows <strong>Online</strong> in real time, and automatically switches to <strong>Offline</strong> when disconnected.</li>
+        <li><strong>Local Wi-Fi Captive Portal (<code>192.168.4.1</code>):</strong> Connecting to the ESP32 AP <code>WomenSafety-ESP32</code> opens the local setup page to scan Wi-Fi networks and enter a password.</li>
+        <li><strong>Remote SOS &amp; Live Telemetry:</strong> Triggering SOS here or on the hardware button starts a continuous <em>beep-beep</em> buzzer alarm until stopped, while streaming pulse BPM and saved GPS coordinates.</li>
       </ul>
     </section>
 
-    <!-- Hardware & Firmware Summary -->
+    <!-- 5. System Architecture & Pinout -->
     <section class="card" aria-labelledby="architecture-heading">
       <h2 id="architecture-heading">System Architecture</h2>
       <div class="table-wrap">
         <table>
-          <caption>PlatformIO ESP32-WROOM Module Details</caption>
+          <caption>ESP32-WROOM-32 Hardware Pin Mapping</caption>
           <thead>
             <tr>
-              <th scope="col">Component</th>
-              <th scope="col">Detail</th>
+              <th scope="col">Module / Signal</th>
+              <th scope="col">ESP32 Pin</th>
+              <th scope="col">Function</th>
             </tr>
           </thead>
           <tbody>
-            <tr><th scope="row">Microcontroller</th><td>ESP32-WROOM-32 (<code>esp32dev</code>)</td></tr>
-            <tr><th scope="row">Framework</th><td>PlatformIO + Arduino ESP32</td></tr>
-            <tr><th scope="row">Local Setup Portal</th><td>Captive Portal AP (<code>WomenSafety-ESP32</code> / <code>192.168.4.1</code>)</td></tr>
-            <tr><th scope="row">Network Storage</th><td>Non-volatile ESP32 <code>Preferences</code> (NVS)</td></tr>
-            <tr><th scope="row">Public Status Page</th><td>GitHub Pages (<code>web_app/</code>)</td></tr>
+            <tr><th scope="row">Pulse Sensor</th><td><code>GPIO 34</code></td><td>Analog BPM &amp; anomaly detection</td></tr>
+            <tr><th scope="row">NEO-6M GPS</th><td><code>RX 16 / TX 17</code></td><td>Live coordinates &amp; NVS last fix</td></tr>
+            <tr><th scope="row">SOS Button</th><td><code>GPIO 4</code></td><td>Trigger SOS / hold to stop</td></tr>
+            <tr><th scope="row">Buzzer</th><td><code>GPIO 23</code></td><td>Continuous beep-beep SOS alarm</td></tr>
+            <tr><th scope="row">Status LEDs</th><td><code>GPIO 18 / 19</code></td><td>OK LED (18) &amp; Alert LED (19)</td></tr>
           </tbody>
         </table>
       </div>
     </section>
 
-    <!-- Contributors & Developers -->
+    <!-- 6. Project Contributors & Developers -->
     <section class="card card-wide" aria-labelledby="contributors-heading">
       <h2 id="contributors-heading">Project Contributors &amp; Developers</h2>
       <p class="muted">
