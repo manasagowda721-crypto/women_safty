@@ -2,11 +2,13 @@
 #include <ArduinoJson.h>
 #include <DNSServer.h>
 #include <ESPmDNS.h>
+#include <HTTPClient.h>
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WebSocketsServer.h>
 #include <WiFi.h>
 #include <WiFiClient.h>
+#include <WiFiClientSecure.h>
 
 #include "config.h"
 #include "portal_html.h"
@@ -23,6 +25,9 @@ struct NetState {
   bool internetOnline = false;
   unsigned long internetLatencyMs = 0;
   unsigned long lastInternetCheckMs = 0;
+  bool cloudSynced = false;
+  int cloudHttpCode = 0;
+  unsigned long lastCloudHeartbeatMs = 0;
 } netState;
 
 String serialRxBuffer;
@@ -66,6 +71,43 @@ void runInternetCheck() {
   client.stop();
 }
 
+/**
+ * Publishes an Online/Offline heartbeat to the cloud channel read by GitHub Pages.
+ */
+void publishCloudHeartbeat(bool onlineFlag = true) {
+  if (WiFi.status() != WL_CONNECTED || (!netState.internetOnline && onlineFlag)) {
+    netState.cloudSynced = false;
+    return;
+  }
+
+  JsonDocument hb;
+  hb["device"] = "ESP32-WROOM-32";
+  hb["online"] = onlineFlag;
+  hb["ssid"] = WiFi.SSID();
+  hb["rssi"] = WiFi.RSSI();
+  hb["latencyMs"] = netState.internetLatencyMs;
+  hb["uptimeMs"] = millis();
+
+  String body;
+  serializeJson(hb, body);
+
+  WiFiClientSecure secureClient;
+  secureClient.setInsecure();
+
+  HTTPClient https;
+  https.setTimeout(4000);
+  if (https.begin(secureClient, CLOUD_HEARTBEAT_URL)) {
+    https.addHeader("Content-Type", "text/plain");
+    int code = https.POST(body);
+    netState.cloudHttpCode = code;
+    netState.cloudSynced = (code >= 200 && code < 300);
+    https.end();
+  } else {
+    netState.cloudHttpCode = -1;
+    netState.cloudSynced = false;
+  }
+}
+
 String buildStateJson(const char* eventName = "net_state") {
   JsonDocument doc;
   doc["event"] = eventName;
@@ -90,6 +132,8 @@ String buildStateJson(const char* eventName = "net_state") {
   inet["online"] = netState.internetOnline;
   inet["latencyMs"] = netState.internetLatencyMs;
   inet["testHost"] = INTERNET_TEST_HOST;
+  inet["cloudSynced"] = netState.cloudSynced;
+  inet["cloudHttpCode"] = netState.cloudHttpCode;
 
   JsonObject sys = doc["system"].to<JsonObject>();
   sys["chipModel"] = ESP.getChipModel();
@@ -140,6 +184,10 @@ bool connectStationWifi(const String& ssid, const String& password) {
     digitalWrite(STATUS_LED_PIN, HIGH);
     MDNS.begin(MDNS_HOSTNAME);
     runInternetCheck();
+    if (netState.internetOnline) {
+      publishCloudHeartbeat(true);
+      netState.lastCloudHeartbeatMs = millis();
+    }
     return true;
   }
 
@@ -218,6 +266,10 @@ bool handleCommandJson(const String& rawJson, String& errorOut) {
   }
   if (cmd == "internet_check") {
     runInternetCheck();
+    if (netState.internetOnline) {
+      publishCloudHeartbeat(true);
+      netState.lastCloudHeartbeatMs = millis();
+    }
     broadcastState("internet_checked");
     return true;
   }
@@ -242,12 +294,16 @@ bool handleCommandJson(const String& rawJson, String& errorOut) {
     return true;
   }
   if (cmd == "forget_wifi") {
+    if (WiFi.status() == WL_CONNECTED && netState.internetOnline) {
+      publishCloudHeartbeat(false);
+    }
     prefs.begin("wifi", false);
     prefs.clear();
     prefs.end();
     WiFi.disconnect(true, true);
     netState.internetOnline = false;
     netState.internetLatencyMs = 0;
+    netState.cloudSynced = false;
     digitalWrite(STATUS_LED_PIN, LOW);
     startCaptivePortalAp();
     broadcastState("wifi_forgotten");
@@ -467,5 +523,14 @@ void loop() {
   if (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
     lastTelemetryMs = now;
     Serial.println(buildStateJson("heartbeat"));
+  }
+
+  if (now - netState.lastCloudHeartbeatMs >= CLOUD_HEARTBEAT_MS) {
+    netState.lastCloudHeartbeatMs = now;
+    if (WiFi.status() == WL_CONNECTED && netState.internetOnline) {
+      publishCloudHeartbeat(true);
+    } else {
+      netState.cloudSynced = false;
+    }
   }
 }

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>ESP32-WROOM Wi-Fi &amp; Internet Manager | Women Safety Project</title>
+  <title>Women Safety Project | ESP32-WROOM Live Status &amp; Contributors</title>
   <link rel="stylesheet" href="./styles.css">
   <script type="module" src="./app.js"></script>
 </head>
@@ -14,21 +14,13 @@
   <header class="site-header">
     <div class="container header-inner">
       <div class="brand">
-        <p class="eyebrow">ESP32-WROOM-32 &middot; Captive Portal &amp; Internet Telemetry</p>
-        <h1>ESP32 Wi-Fi &amp; Internet Console</h1>
+        <p class="eyebrow">PlatformIO &middot; ESP32-WROOM-32 IoT Project</p>
+        <h1>Women Safety System</h1>
       </div>
-      <div class="status-cluster" aria-label="Connection status summary">
-        <span id="transport-badge" class="badge badge-neutral">
-          <span class="badge-icon" aria-hidden="true">&#9675;</span>
-          <span id="transport-label">Offline</span>
-        </span>
-        <span id="wifi-badge" class="badge badge-warn">
-          <span class="badge-icon" aria-hidden="true">&#9678;</span>
-          <span id="wifi-label">Wi-Fi: Not Linked</span>
-        </span>
-        <span id="internet-badge" class="badge badge-warn">
-          <span class="badge-icon" aria-hidden="true">&#9729;</span>
-          <span id="internet-label">Internet: Unknown</span>
+      <div class="status-cluster" aria-label="ESP32 internet status">
+        <span id="online-badge" class="badge badge-offline" role="status" aria-live="polite">
+          <span id="online-icon" class="badge-icon" aria-hidden="true">&#9675;</span>
+          <span id="online-label">Offline</span>
         </span>
       </div>
     </div>
@@ -37,33 +29,31 @@
   <main id="main-content" class="container layout-grid" tabindex="-1">
     <div id="live-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
 
-    <!-- Card 1: Live Wi-Fi & Internet Telemetry -->
-    <section class="card card-wide" aria-labelledby="telemetry-heading">
+    <!-- Top Live Online / Offline Status Banner -->
+    <section class="card card-wide" aria-labelledby="device-status-heading">
       <div class="card-header">
         <div>
-          <h2 id="telemetry-heading">ESP32 Wi-Fi &amp; Internet Performance</h2>
-          <p id="status-subtitle" class="muted">
-            Connect directly to the ESP32 AP (<code>WomenSafety-ESP32</code> &rarr; <code>192.168.4.1</code>) for auto-opening Captive Portal, or link below via Wi-Fi / USB Serial.
+          <h2 id="device-status-heading">ESP32 Device Status</h2>
+          <p id="status-description" class="muted">
+            Checking whether the ESP32-WROOM is connected to Wi-Fi with active Internet access&hellip;
           </p>
         </div>
-        <div class="toolbar">
-          <button id="test-internet-btn" type="button" class="btn btn-primary">Test Internet</button>
-          <button id="ap-off-btn" type="button" class="btn btn-secondary" hidden>Switch to STA-Only</button>
-          <button id="forget-wifi-btn" type="button" class="btn btn-secondary">Forget Saved Wi-Fi</button>
-        </div>
+        <button id="refresh-status-btn" type="button" class="btn btn-secondary">
+          Refresh Status
+        </button>
       </div>
 
       <dl class="meta-strip">
         <div>
-          <dt>Station Wi-Fi (SSID)</dt>
+          <dt>Device State</dt>
+          <dd id="meta-state">Offline</dd>
+        </div>
+        <div>
+          <dt>Connected Wi-Fi</dt>
           <dd id="meta-ssid">&mdash;</dd>
         </div>
         <div>
-          <dt>Station IP / mDNS</dt>
-          <dd id="meta-ip">&mdash;</dd>
-        </div>
-        <div>
-          <dt>Signal Strength (RSSI)</dt>
+          <dt>Wi-Fi Signal (RSSI)</dt>
           <dd id="meta-rssi">&mdash;</dd>
         </div>
         <div>
@@ -71,133 +61,93 @@
           <dd id="meta-latency">&mdash;</dd>
         </div>
         <div>
-          <dt>Setup Captive AP</dt>
-          <dd id="meta-ap">WomenSafety-ESP32 (192.168.4.1)</dd>
-        </div>
-        <div>
-          <dt>ESP32 Free Heap</dt>
-          <dd id="meta-heap">&mdash;</dd>
-        </div>
-        <div>
-          <dt>CPU / Chip</dt>
-          <dd id="meta-chip">ESP32-WROOM-32</dd>
-        </div>
-        <div>
-          <dt>Uptime</dt>
+          <dt>Device Uptime</dt>
           <dd id="meta-uptime">&mdash;</dd>
+        </div>
+        <div>
+          <dt>Last Heartbeat</dt>
+          <dd id="meta-last-seen">Waiting&hellip;</dd>
         </div>
       </dl>
     </section>
 
-    <!-- Card 2: Link to ESP32 Device -->
-    <section class="card" aria-labelledby="link-heading">
-      <h2 id="link-heading">Link to ESP32 Device</h2>
+    <!-- Project Overview -->
+    <section class="card" aria-labelledby="overview-heading">
+      <h2 id="overview-heading">About the Project</h2>
+      <p>
+        This project uses an <strong>ESP32 DevKit WROOM</strong> built with <strong>PlatformIO</strong> as the core hardware module for the Women Safety System, paired with this web portal hosted on GitHub Pages.
+      </p>
+      <ul class="feature-list">
+        <li><strong>Local Device Setup (<code>192.168.4.1</code>):</strong> Connecting to the ESP32 Wi-Fi network <code>WomenSafety-ESP32</code> opens the device's built-in Captive Portal directly so any local Wi-Fi network and password can be selected and saved.</li>
+        <li><strong>Online / Offline Cloud Monitoring:</strong> Once connected to Wi-Fi with Internet access, the ESP32 publishes live heartbeats so this GitHub Page shows <strong>Online</strong> in real time, and automatically switches to <strong>Offline</strong> when disconnected.</li>
+      </ul>
+    </section>
 
-      <form id="wifi-connect-form" aria-labelledby="wifi-link-heading" novalidate>
-        <h3 id="wifi-link-heading">Connect Over Wi-Fi (HTTP / WebSocket)</h3>
-        <div class="form-field">
-          <label for="esp-host">ESP32 Hostname or IP Address <span aria-hidden="true">*</span></label>
-          <span id="esp-host-hint" class="hint">
-            Captive AP: <code>192.168.4.1</code> or router mDNS <code>esp32-safety.local</code>.
-          </span>
-          <input
-            id="esp-host"
-            name="espHost"
-            type="text"
-            value="192.168.4.1"
-            required
-            autocorrect="off"
-            autocapitalize="none"
-            spellcheck="false"
-            enterkeyhint="done"
-            aria-describedby="esp-host-hint esp-host-error"
-          >
-          <span id="esp-host-error" class="field-error" role="alert"></span>
-        </div>
-
-        <div class="btn-row">
-          <button id="wifi-connect-btn" type="submit" class="btn btn-primary">Connect to ESP32</button>
-          <button id="wifi-disconnect-btn" type="button" class="btn btn-secondary" hidden>Disconnect</button>
-          <button id="wifi-refresh-btn" type="button" class="btn btn-secondary">Poll Status</button>
-        </div>
-      </form>
-
-      <hr class="divider">
-
-      <div>
-        <h3>Or Link via USB Web Serial</h3>
-        <p class="hint">Connect ESP32 via USB at <code>115200</code> baud in Chrome or Edge (also works on GitHub Pages HTTPS).</p>
-        <p id="serial-support-note" class="inline-notice" hidden></p>
-        <div class="btn-row">
-          <button id="serial-connect-btn" type="button" class="btn btn-secondary">Connect USB Serial</button>
-          <button id="serial-disconnect-btn" type="button" class="btn btn-secondary" hidden>Disconnect USB</button>
-        </div>
+    <!-- Hardware & Firmware Summary -->
+    <section class="card" aria-labelledby="architecture-heading">
+      <h2 id="architecture-heading">System Architecture</h2>
+      <div class="table-wrap">
+        <table>
+          <caption>PlatformIO ESP32-WROOM Module Details</caption>
+          <thead>
+            <tr>
+              <th scope="col">Component</th>
+              <th scope="col">Detail</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">Microcontroller</th><td>ESP32-WROOM-32 (<code>esp32dev</code>)</td></tr>
+            <tr><th scope="row">Framework</th><td>PlatformIO + Arduino ESP32</td></tr>
+            <tr><th scope="row">Local Setup Portal</th><td>Captive Portal AP (<code>WomenSafety-ESP32</code> / <code>192.168.4.1</code>)</td></tr>
+            <tr><th scope="row">Network Storage</th><td>Non-volatile ESP32 <code>Preferences</code> (NVS)</td></tr>
+            <tr><th scope="row">Public Status Page</th><td>GitHub Pages (<code>web_app/</code>)</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
-    <!-- Card 3: Wi-Fi Network Scanner & Credentials -->
-    <section class="card" aria-labelledby="provision-heading">
-      <div class="card-header">
-        <h2 id="provision-heading">Select Wi-Fi &amp; Password</h2>
-        <button id="scan-wifi-btn" type="button" class="btn btn-secondary btn-compact">Scan Wi-Fi</button>
-      </div>
-
-      <p class="hint">Scan nearby networks and tap one to fill its SSID, or type any Wi-Fi name manually.</p>
-      <ul id="network-list" class="network-list" aria-live="polite"></ul>
-
-      <form id="wifi-provision-form" aria-labelledby="provision-heading" novalidate>
-        <div class="form-field">
-          <label for="router-ssid">Wi-Fi Name (SSID) <span aria-hidden="true">*</span></label>
-          <input
-            id="router-ssid"
-            name="ssid"
-            type="text"
-            required
-            autocorrect="off"
-            autocapitalize="none"
-            spellcheck="false"
-            enterkeyhint="next"
-            aria-describedby="router-ssid-error"
-          >
-          <span id="router-ssid-error" class="field-error" role="alert"></span>
-        </div>
-
-        <div class="form-field">
-          <label for="router-pass">Wi-Fi Password</label>
-          <div class="pw-row">
-            <input
-              id="router-pass"
-              name="password"
-              type="password"
-              autocomplete="off"
-              enterkeyhint="done"
-            >
-            <button id="toggle-pass-btn" type="button" class="btn btn-secondary" aria-pressed="false">
-              Show
-            </button>
+    <!-- Contributors & Developers -->
+    <section class="card card-wide" aria-labelledby="contributors-heading">
+      <h2 id="contributors-heading">Project Contributors &amp; Developers</h2>
+      <p class="muted">
+        Designed and developed collaboratively by the project team:
+      </p>
+      <ul class="contributors-grid">
+        <li class="contributor-card">
+          <span class="avatar" aria-hidden="true">S</span>
+          <div>
+            <h3>Shruthi</h3>
+            <p class="muted">Contributor &amp; Developer</p>
           </div>
-          <span class="hint">Leave blank for open Wi-Fi networks.</span>
-        </div>
-
-        <button id="provision-submit-btn" type="submit" class="btn btn-primary">
-          Connect ESP32 to Wi-Fi
-        </button>
-      </form>
-    </section>
-
-    <!-- Card 4: Live Event Log -->
-    <section class="card card-wide" aria-labelledby="log-heading">
-      <div class="label-row">
-        <h2 id="log-heading">Device &amp; Network Event Log</h2>
-        <button id="clear-log-btn" type="button" class="btn btn-secondary btn-compact">Clear Log</button>
-      </div>
-      <ol id="event-log" class="event-log"></ol>
+        </li>
+        <li class="contributor-card">
+          <span class="avatar" aria-hidden="true">T</span>
+          <div>
+            <h3>Tejaswini</h3>
+            <p class="muted">Contributor &amp; Developer</p>
+          </div>
+        </li>
+        <li class="contributor-card">
+          <span class="avatar" aria-hidden="true">M</span>
+          <div>
+            <h3>Manasa</h3>
+            <p class="muted">Contributor &amp; Developer</p>
+          </div>
+        </li>
+        <li class="contributor-card">
+          <span class="avatar" aria-hidden="true">V</span>
+          <div>
+            <h3>Varshini</h3>
+            <p class="muted">Contributor &amp; Developer</p>
+          </div>
+        </li>
+      </ul>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p class="footer-project">Women Safety Project &middot; PlatformIO ESP32-WROOM Wi-Fi &amp; Internet Portal</p>
+      <p class="footer-project">Women Safety Project &middot; PlatformIO ESP32-WROOM</p>
       <p class="footer-credits">
         Developed by <strong>Shruthi</strong>, <strong>Tejaswini</strong>, <strong>Manasa</strong>, and <strong>Varshini</strong>
       </p>

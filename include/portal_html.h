@@ -146,6 +146,7 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
         <div class="stat"><dt>Internet Check</dt><dd id="st-inet">&mdash;</dd></div>
         <div class="stat"><dt>Latency</dt><dd id="st-lat">&mdash;</dd></div>
         <div class="stat"><dt>Setup AP</dt><dd id="st-ap">&mdash;</dd></div>
+        <div class="stat"><dt>GitHub Page Sync</dt><dd id="st-cloud">&mdash;</dd></div>
         <div class="stat"><dt>Free Heap</dt><dd id="st-heap">&mdash;</dd></div>
         <div class="stat"><dt>Uptime</dt><dd id="st-up">&mdash;</dd></div>
       </dl>
@@ -222,6 +223,7 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       $('st-inet').textContent = inet.online ? 'Online' : 'Offline';
       $('st-lat').textContent = inet.online ? `${inet.latencyMs} ms` : '—';
       $('st-ap').textContent = w.apActive ? `${w.apSsid} (${w.apIp})` : 'Disabled (STA-only)';
+      $('st-cloud').textContent = inet.cloudSynced ? `Online (HTTP ${inet.cloudHttpCode})` : 'Not synced';
       $('st-heap').textContent = sys.freeHeap ? `${Math.round(sys.freeHeap / 1024)} KB` : '—';
       $('st-up').textContent = fmtUptime(d.uptimeMs);
       $('ap-off-btn').hidden = !(w.staConnected && w.apActive);
